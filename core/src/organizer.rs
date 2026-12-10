@@ -1,4 +1,5 @@
-//! Suggests where new files should go, moves them, and keeps an undo log.
+//! Suggests where new files should go. Moving them is done by `actions`,
+//! through `safefs`, with a journal entry for undo.
 //! v0 uses rules (file type + name + text check). The AI classifier plugs in later
 //! behind the same `Suggestion` shape.
 
@@ -17,12 +18,6 @@ pub struct Suggestion {
     pub destination: String,
     pub reason: String,
     pub sensitive: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MoveRecord {
-    pub from: PathBuf,
-    pub to: PathBuf,
 }
 
 const MAX_TEXT_BYTES: u64 = 256 * 1024;
@@ -91,59 +86,21 @@ pub fn classify(path: &Path) -> Suggestion {
     }
 }
 
-/// Lists regular files directly inside `dir` (not recursive) with a suggestion each.
-/// Skips hidden files and partial downloads.
+/// Lists plain files directly inside `dir` (not recursive) with a suggestion each.
+/// Skips links, hidden files, partial downloads and cloud files that aren't downloaded.
 pub fn scan(dir: &Path) -> std::io::Result<Vec<Suggestion>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let partial = [".crdownload", ".part", ".download", ".tmp"].iter().any(|s| name.ends_with(s));
-        if path.is_file() && !name.starts_with('.') && !partial {
+        let plain = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !crate::cloud::online_only(&m));
+        if plain && !name.starts_with('.') && !partial && !name.is_empty() {
             out.push(classify(&path));
         }
     }
     out.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     Ok(out)
-}
-
-/// Picks a free path: "name.ext", then "name (2).ext", and so on. Never overwrites.
-fn free_path(dir: &Path, file_name: &str) -> PathBuf {
-    let first = dir.join(file_name);
-    if !first.exists() {
-        return first;
-    }
-    let p = Path::new(file_name);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
-    let ext = p.extension().and_then(|s| s.to_str());
-    (2..)
-        .map(|n| match ext {
-            Some(e) => dir.join(format!("{stem} ({n}).{e}")),
-            None => dir.join(format!("{stem} ({n})")),
-        })
-        .find(|c| !c.exists())
-        .expect("unbounded search finds a free name")
-}
-
-/// Moves a file into `root/destination`, creating folders as needed.
-pub fn apply(s: &Suggestion, root: &Path) -> std::io::Result<MoveRecord> {
-    if s.destination.split('/').any(|seg| seg == ".." || seg.is_empty()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad destination"));
-    }
-    let dir = root.join(&s.destination);
-    fs::create_dir_all(&dir)?;
-    let to = free_path(&dir, &s.file_name);
-    fs::rename(&s.path, &to)?;
-    Ok(MoveRecord { from: s.path.clone(), to })
-}
-
-/// Puts a moved file back where it came from (never overwriting).
-pub fn undo(rec: &MoveRecord) -> std::io::Result<PathBuf> {
-    let dir = rec.from.parent().unwrap_or(Path::new("."));
-    let name = rec.from.file_name().and_then(|n| n.to_str()).unwrap_or("restored");
-    let back = free_path(dir, name);
-    fs::rename(&rec.to, &back)?;
-    Ok(back)
 }
 
 #[cfg(test)]
@@ -177,30 +134,5 @@ mod tests {
         let found = scan(d.path()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].file_name, "photo.jpg");
-    }
-
-    #[test]
-    fn apply_and_undo_round_trip_without_overwriting() {
-        let src = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join("Pictures")).unwrap();
-        touch(&root.path().join("Pictures"), "photo.jpg", "old");
-        let p = touch(src.path(), "photo.jpg", "new");
-
-        let rec = apply(&classify(&p), root.path()).unwrap();
-        assert_eq!(rec.to, root.path().join("Pictures/photo (2).jpg"));
-        assert_eq!(fs::read_to_string(root.path().join("Pictures/photo.jpg")).unwrap(), "old");
-
-        let back = undo(&rec).unwrap();
-        assert_eq!(back, p);
-        assert_eq!(fs::read_to_string(&p).unwrap(), "new");
-    }
-
-    #[test]
-    fn rejects_escaping_destination() {
-        let d = tempfile::tempdir().unwrap();
-        let mut s = classify(&touch(d.path(), "a.txt", ""));
-        s.destination = "../outside".into();
-        assert!(apply(&s, d.path()).is_err());
     }
 }

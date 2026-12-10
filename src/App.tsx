@@ -1,10 +1,13 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import {
-  applyFix, applySuggestion, fileName, findProblems, gb, Problem, scanDownloads, scanForViruses, Status, StorageReport,
-  storageReport, Suggestion, systemStatus, trashFiles, undoLast, DigestSettings, getDigestSettings, setDigestSettings,
-  sendDigestNow, askPip, localAiAvailable,
+  applyFix, fileItem, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
+  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, DigestSettings, getDigestSettings,
+  setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
+  resetMemory, importOldMemory, Undone,
 } from "./api";
-import { DEFAULT_MODEL, fromModel, Job, loadMemory, Memory, saveMemory, understand } from "./brain";
+import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./brain";
+import { Choice, initialChoice, withoutTrashed } from "./cleanup";
+import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import "./App.css";
 
@@ -19,15 +22,15 @@ const JOBS: { id: Job; label: string; ready: boolean }[] = [
 ];
 
 export default function App() {
-  const [memory, setMemory] = useState<Memory>(loadMemory);
+  const [memory, setMemory] = useState<Memory>({ name: null, facts: [], stored_in: null });
   const [mood, setMood] = useState<Mood>("idle");
   const [quality, setQuality] = useState<Quality>("hd");
-  const [speech, setSpeech] = useState(
-    memory.name ? `Welcome back, ${memory.name}! What should we do?` : "Hi! I'm Pip. I keep your computer tidy, fast and safe.",
-  );
-  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [speech, setSpeech] = useState("Hi! I'm Pip. I keep your computer tidy, fast and safe.");
+  const [suggestions, setSuggestions] = useState<OrganizeItem[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
-  const [space, setSpace] = useState<StorageReport | null>(null);
+  const [space, setSpace] = useState<SpaceView | null>(null);
+  const [choice, setChoice] = useState<Choice>({ keep: {}, trash: new Set() });
+  const [entries, setEntries] = useState<Entry[]>([]);
   const [problems, setProblems] = useState<Problem[] | null>(null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [draft, setDraft] = useState("");
@@ -38,17 +41,32 @@ export default function App() {
   const [localAi, setLocalAi] = useState(false);
   const [thinking, setThinking] = useState(false);
 
-  useEffect(() => saveMemory(memory), [memory]);
   useEffect(() => {
     getDigestSettings().then(setDigest).catch(() => setDigest(null));
     localAiAvailable().then(setLocalAi).catch(() => setLocalAi(false));
+    refreshHistory();
+    // Move memory that older versions kept in the window into the database, once.
+    const old = readOldMemory();
+    const load = old ? importOldMemory(old.name, old.facts).then((m) => (clearOldMemory(), m)) : getMemory();
+    load
+      .then((m) => {
+        setMemory(m);
+        if (m.name) setSpeech(`Welcome back, ${m.name}! What should we do?`);
+      })
+      .catch(() => {});
   }, []);
-  // Keep the name Pip uses in the morning update in step with what Pip learned.
-  useEffect(() => {
-    if (digest && memory.name && digest.name !== memory.name) {
-      setDigestSettings(digest.enabled, digest.time, memory.name).then(setDigest).catch(() => {});
+
+  function refreshHistory() {
+    history().then(setEntries).catch(() => {});
+  }
+
+  async function changeMemory(change: Promise<Memory>) {
+    try {
+      setMemory(await change);
+    } catch (e) {
+      say(String(e));
     }
-  }, [memory.name, digest]);
+  }
   useEffect(() => () => window.clearTimeout(happyTimer.current), []);
 
   function say(text: string, next: Mood = "talk") {
@@ -91,6 +109,7 @@ export default function App() {
         setSpeech("Let me see what's taking up your space…");
         const r = await storageReport();
         setSpace(r);
+        setChoice(initialChoice(r));
         const total = r.duplicate_bytes + r.installer_bytes;
         say(
           total > 0
@@ -117,28 +136,58 @@ export default function App() {
     }
   }
 
-  async function approve(s: Suggestion) {
+  async function approve(s: OrganizeItem) {
     setMood("work");
     try {
-      await applySuggestion(s.path);
-      setSuggestions((list) => list.filter((x) => x.path !== s.path));
+      await fileItem(s.id);
+      setSuggestions((list) => list.filter((x) => x.id !== s.id));
       say(`Filed ${s.file_name} in ${s.destination}.`, "happy");
     } catch (e) {
       say(`I couldn't move that one: ${String(e)}`);
+    } finally {
+      refreshHistory();
     }
   }
 
   async function cleanUp() {
-    if (!space) return;
-    const paths = [...space.duplicates.flatMap((d) => d.extra.map((f) => f.path)), ...space.old_installers.map((f) => f.path)];
-    if (paths.length === 0) return;
+    if (!space || choice.trash.size === 0) return;
+    setBusy(true);
     setMood("work");
     try {
-      const freed = await trashFiles(paths);
-      setSpace({ ...space, duplicates: [], old_installers: [], duplicate_bytes: 0, installer_bytes: 0 });
-      say(`Done! I moved ${gb(freed)} to the Trash. Empty the Trash to get that space back, or restore anything you need from it.`, "happy");
+      const ids = [...choice.trash];
+      const out = await trashItems(ids);
+      const view = withoutTrashed(space, new Set(ids));
+      setSpace(view);
+      setChoice(initialChoice(view));
+      const skipped = out.skipped.length ? ` I left ${out.skipped.length} alone: ${out.skipped.map(([n, why]) => `${n} (${why})`).join(", ")}.` : "";
+      say(
+        out.moved > 0
+          ? `I moved ${out.moved} file${out.moved === 1 ? "" : "s"} (${gb(out.moved_bytes)}) to the Trash. Empty the Trash to get that space back.${skipped}`
+          : `Nothing was moved.${skipped}`,
+        out.moved > 0 ? "happy" : "talk",
+      );
+      if (out.skipped.length) setSpace(await storageReport().then((v) => (setChoice(initialChoice(v)), v)));
     } catch (e) {
       say(`I couldn't clean up: ${String(e)}`);
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
+  }
+
+  function explainUndo(u: Undone | null) {
+    if (!u) return say("There's nothing to undo yet.");
+    if (u.how_to) return say(u.how_to);
+    say("Done, I put it back where it was.", "happy");
+  }
+
+  async function undoOne(e: Entry) {
+    try {
+      explainUndo(await undoEntry(e.id));
+    } catch (err) {
+      say(`I couldn't undo that: ${String(err)}`);
+    } finally {
+      refreshHistory();
     }
   }
 
@@ -152,12 +201,14 @@ export default function App() {
       say(`Done! I moved ${gb(freed)} of old temporary files to the Trash. Empty the Trash to get the space back.`, "happy");
     } catch (e) {
       say(`That fix didn't work: ${String(e)}`);
+    } finally {
+      refreshHistory();
     }
   }
 
   async function updateDigest(enabled: boolean, time: string) {
     try {
-      setDigest(await setDigestSettings(enabled, time, memory.name));
+      setDigest(await setDigestSettings(enabled, time));
     } catch (e) {
       say(String(e));
     }
@@ -173,8 +224,13 @@ export default function App() {
   }
 
   async function undo() {
-    const back = await undoLast();
-    say(back ? "Done, I put it back where it was." : "There's nothing to undo yet.");
+    try {
+      explainUndo(await undoLast());
+    } catch (e) {
+      say(`I couldn't undo that: ${String(e)}`);
+    } finally {
+      refreshHistory();
+    }
   }
 
   async function send(e: FormEvent) {
@@ -184,13 +240,19 @@ export default function App() {
     setDraft("");
     setChat((c) => [...c, { from: "me", text }]);
     let intent = understand(text);
+    let usedModel = false;
     if (localAi) {
       setThinking(true);
       setMood("talk");
       setSpeech("Hmm, let me think…");
       try {
-        const answer = await askPip(text, DEFAULT_MODEL, memory.name, memory.facts);
-        if (answer) intent = fromModel(answer);
+        const answer = await askPip(text);
+        if (answer) {
+          usedModel = true;
+          intent = fromModel(answer);
+          // The backend already checked and stored anything the model learned.
+          if (answer.kind === "learn" || answer.kind === "name") getMemory().then(setMemory).catch(() => {});
+        }
       } catch {
         /* keep the rules' answer */
       } finally {
@@ -198,8 +260,8 @@ export default function App() {
       }
     }
     setChat((c) => [...c, { from: "pip", text: intent.reply }]);
-    if (intent.kind === "name") setMemory((m) => ({ ...m, name: intent.name, facts: [`Likes to be called ${intent.name}`, ...m.facts] }));
-    if (intent.kind === "learn") setMemory((m) => ({ ...m, facts: [intent.fact, ...m.facts.filter((f) => f !== intent.fact)].slice(0, 30) }));
+    if (!usedModel && intent.kind === "name") changeMemory(setName(intent.name));
+    if (!usedModel && intent.kind === "learn") changeMemory(addFact(intent.fact));
     say(intent.reply);
     if (intent.kind === "job") runJob(intent.job);
   }
@@ -247,13 +309,14 @@ export default function App() {
               <h2>Where your files go</h2>
               <ul className="list">
                 {suggestions.map((s) => (
-                  <li key={s.path}>
+                  <li key={s.id}>
                     <div>
                       <strong>{s.file_name}</strong>
                       <span>
                         {s.destination} · {s.reason}
                       </span>
                       {s.sensitive && <em>Looks private: check where it should go</em>}
+                      {s.syncs_to && <em className="sync">This folder syncs to {s.syncs_to}</em>}
                     </div>
                     <button type="button" onClick={() => approve(s)}>
                       Approve
@@ -267,32 +330,7 @@ export default function App() {
             </div>
           )}
 
-          {space && (
-            <div className="card">
-              <h2>Free up space</h2>
-              <ul className="facts">
-                <li>Duplicate copies: {space.duplicates.reduce((n, d) => n + d.extra.length, 0)} files, {gb(space.duplicate_bytes)}</li>
-                <li>Old installers in Downloads: {space.old_installers.length} files, {gb(space.installer_bytes)}</li>
-              </ul>
-              {space.duplicate_bytes + space.installer_bytes > 0 && (
-                <button type="button" className="primary" onClick={cleanUp}>
-                  Move {gb(space.duplicate_bytes + space.installer_bytes)} to the Trash
-                </button>
-              )}
-              {space.large_files.length > 0 && (
-                <>
-                  <h3>Biggest files</h3>
-                  <ul className="facts">
-                    {space.large_files.slice(0, 5).map((f) => (
-                      <li key={f.path}>
-                        {fileName(f.path)}: {gb(f.size)}
-                      </li>
-                    ))}
-                  </ul>
-                </>
-              )}
-            </div>
-          )}
+          {space && <SpacePanel view={space} choice={choice} setChoice={setChoice} onTrash={cleanUp} busy={busy} />}
 
           {problems && problems.length > 0 && (
             <div className="card">
@@ -371,16 +409,17 @@ export default function App() {
             </div>
           )}
 
-          {memory.facts.length > 0 && (
-            <div className="card">
-              <h2>What Pip remembers</h2>
-              <ul className="facts">
-                {memory.facts.map((f) => (
-                  <li key={f}>{f}</li>
-                ))}
-              </ul>
-            </div>
-          )}
+          <HistoryPanel entries={entries} onUndo={undoOne} busy={busy} />
+
+          <MemoryPanel
+            key={memory.name ?? ""}
+            memory={memory}
+            onName={(n) => changeMemory(setName(n))}
+            onAdd={(t) => changeMemory(addFact(t))}
+            onEdit={(id, t) => changeMemory(updateFact(id, t))}
+            onDelete={(id) => changeMemory(deleteFact(id))}
+            onReset={() => changeMemory(resetMemory())}
+          />
         </aside>
       </main>
     </div>

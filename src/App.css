@@ -56,3 +56,20 @@ button, input, select { font: inherit; }
 .row { display: flex; gap: 10px; align-items: center; font-size: 14px; min-height: 40px; }
 .row input[type="time"] { padding: 6px 8px; border-radius: 10px; border: 2px solid var(--line); }
 .hint { margin: -4px 0 10px; font-size: 13px; color: #5e5a70; line-height: 1.45; }
+.row { flex-wrap: wrap; }
+.row input[type="text"], .row input:not([type]) { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 10px; border: 2px solid var(--line); }
+.row button:not(.link):not(.primary) { padding: 8px 14px; border-radius: 10px; border: 0; background: var(--teal); color: #fff; font-weight: 700; cursor: pointer; }
+.row.grow { flex: 1; }
+.card button.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.group { border: 1px solid #f6ebda; border-radius: 14px; margin: 8px 0; padding: 6px 10px 8px; }
+.group legend { font-size: 13px; font-weight: 700; padding: 0 4px; }
+.copy { display: flex; gap: 10px; align-items: center; font-size: 13px; padding: 3px 0; }
+.keep { display: flex; gap: 4px; align-items: center; white-space: nowrap; color: var(--teal); font-weight: 600; }
+.pick { display: flex; gap: 6px; align-items: center; min-width: 0; font-size: 13px; padding: 3px 0; }
+.pick span { overflow-wrap: anywhere; }
+.pick small { color: #5e5a70; }
+.list li em.sync { color: #1d4ed8; }
+.list li .actions { display: flex; gap: 10px; }
+.list li .actions .link { margin: 0; }
+.history li span { font-size: 12px; }
+.list li .actions button.link { background: none; color: var(--teal); padding: 6px 0; border: 0; font-weight: 600; }

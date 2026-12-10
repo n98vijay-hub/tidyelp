@@ -2,15 +2,29 @@
 // browser (`npm run dev`) so the UI can be worked on without the desktop shell.
 import { invoke } from "@tauri-apps/api/core";
 
-export type Suggestion = {
-  path: string;
+export type OrganizeItem = {
+  id: number;
   file_name: string;
   category: string;
   destination: string;
   reason: string;
   sensitive: boolean;
+  syncs_to: string | null;
 };
-export type MoveRecord = { from: string; to: string };
+export type Done = { entry_id: number; to: string | null; bytes: number };
+export type Undone = { restored_to: string | null; how_to: string | null };
+export type Entry = {
+  id: number;
+  batch: number;
+  created_at: number;
+  op: "move" | "trash";
+  src: string;
+  dst: string | null;
+  size: number;
+  status: "pending" | "done" | "failed" | "undone";
+  detail: string | null;
+  undone_at: number | null;
+};
 export type Status = {
   disks: { name: string; mount: string; total_gb: number; free_gb: number }[];
   memory_used_pct: number;
@@ -21,22 +35,37 @@ export type Status = {
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-const sample: Suggestion[] = [
-  { path: "/Downloads/scan_0012.txt", file_name: "scan_0012.txt", category: "Government ID", destination: "Personal/Government IDs", reason: "Found a Social Security number pattern", sensitive: true },
-  { path: "/Downloads/W2_2026.pdf", file_name: "W2_2026.pdf", category: "Tax", destination: "Finance/Taxes", reason: "Name looks like a tax form", sensitive: false },
-  { path: "/Downloads/Zoom_setup.exe", file_name: "Zoom_setup.exe", category: "Installer", destination: "Installers", reason: "Installer file, usually safe to remove after installing", sensitive: false },
+// Sample data for `npm run dev` in a plain browser only. The desktop app never uses it.
+const sample: OrganizeItem[] = [
+  { id: 1, file_name: "scan_0012.txt", category: "Government ID", destination: "Documents/Personal/Government IDs", reason: "Found a Social Security number pattern", sensitive: true, syncs_to: null },
+  { id: 2, file_name: "W2_2026.pdf", category: "Tax", destination: "Documents/Finance/Taxes", reason: "Name looks like a tax form", sensitive: false, syncs_to: "OneDrive" },
+  { id: 3, file_name: "Zoom_setup.exe", category: "Installer", destination: "Documents/Installers", reason: "Installer file, usually safe to remove after installing", sensitive: false, syncs_to: null },
 ];
+let sampleHistory: Entry[] = [];
 
-export async function scanDownloads(): Promise<Suggestion[]> {
+export async function scanDownloads(): Promise<OrganizeItem[]> {
   return inTauri ? invoke("scan_downloads") : sample;
 }
 
-export async function applySuggestion(path: string): Promise<MoveRecord> {
-  return inTauri ? invoke("apply_suggestion", { path }) : { from: path, to: "/Documents/" + path };
+export async function fileItem(id: number): Promise<Done> {
+  if (inTauri) return invoke("file_item", { id });
+  const s = sample.find((x) => x.id === id)!;
+  sampleHistory = [{ id: sampleHistory.length + 1, batch: 1, created_at: Date.now() / 1000, op: "move", src: "/Downloads/" + s.file_name, dst: "/" + s.destination + "/" + s.file_name, size: 1000, status: "done", detail: null, undone_at: null }, ...sampleHistory];
+  return { entry_id: sampleHistory[0].id, to: sampleHistory[0].dst, bytes: 1000 };
 }
 
-export async function undoLast(): Promise<string | null> {
+export async function undoLast(): Promise<Undone | null> {
   return inTauri ? invoke("undo_last") : null;
+}
+
+export async function undoEntry(id: number): Promise<Undone> {
+  if (inTauri) return invoke("undo_entry", { id });
+  sampleHistory = sampleHistory.map((e) => (e.id === id ? { ...e, status: "undone" } : e));
+  return { restored_to: "/Downloads", how_to: null };
+}
+
+export async function history(): Promise<Entry[]> {
+  return inTauri ? invoke("history") : sampleHistory;
 }
 
 export async function systemStatus(): Promise<Status> {
@@ -50,14 +79,17 @@ export async function systemStatus(): Promise<Status> {
   };
 }
 
-export type FileItem = { path: string; size: number };
-export type StorageReport = {
-  duplicates: { keep: string; extra: FileItem[] }[];
-  old_installers: FileItem[];
-  large_files: FileItem[];
+export type SpaceFile = { id: number; path: string; size: number };
+export type SpaceGroup = { group: number; size: number; copies: SpaceFile[] };
+export type SpaceView = {
+  duplicates: SpaceGroup[];
+  old_installers: SpaceFile[];
+  large_files: SpaceFile[];
   duplicate_bytes: number;
   installer_bytes: number;
+  skipped_online_only: number;
 };
+export type TrashOutcome = { moved_bytes: number; moved: number; skipped: [string, string][] };
 export type Fix = "free_space" | "clear_old_temp";
 export type Problem = { id: string; title: string; why: string; fix: Fix | null };
 export type ScanResult =
@@ -66,20 +98,21 @@ export type ScanResult =
   | { result: "no_engine"; hint: string }
   | { result: "failed"; engine: string; message: string };
 
-export async function storageReport(): Promise<StorageReport> {
+export async function storageReport(): Promise<SpaceView> {
   if (inTauri) return invoke("storage_report");
   const gb = 1024 ** 3;
   return {
-    duplicates: [{ keep: "/Pictures/beach.jpg", extra: [{ path: "/Downloads/beach (1).jpg", size: 0.004 * gb }] }],
-    old_installers: [{ path: "/Downloads/Zoom_setup.exe", size: 0.09 * gb }],
-    large_files: [{ path: "/Videos/old-backup.zip", size: 6.2 * gb }],
+    duplicates: [{ group: 1, size: 0.004 * gb, copies: [{ id: 10, path: "/Pictures/beach.jpg", size: 0.004 * gb }, { id: 11, path: "/Downloads/beach (1).jpg", size: 0.004 * gb }] }],
+    old_installers: [{ id: 12, path: "/Downloads/Zoom_setup.exe", size: 0.09 * gb }],
+    large_files: [{ id: 13, path: "/Videos/old-backup.zip", size: 6.2 * gb }],
     duplicate_bytes: 0.004 * gb,
     installer_bytes: 0.09 * gb,
+    skipped_online_only: 0,
   };
 }
 
-export async function trashFiles(paths: string[]): Promise<number> {
-  return inTauri ? invoke("trash_files", { paths }) : 0;
+export async function trashItems(ids: number[]): Promise<TrashOutcome> {
+  return inTauri ? invoke("trash_items", { ids }) : { moved_bytes: 0, moved: ids.length, skipped: [] };
 }
 
 export async function findProblems(): Promise<Problem[]> {
@@ -96,25 +129,28 @@ export async function scanForViruses(): Promise<ScanResult> {
 }
 
 export function gb(bytes: number): string {
+  if (bytes <= 0) return "0 MB";
   const g = bytes / 1024 ** 3;
-  return g >= 1 ? `${g.toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
+  if (g >= 1) return `${g.toFixed(1)} GB`;
+  const mb = bytes / 1024 ** 2;
+  return mb >= 1 ? `${Math.round(mb)} MB` : "less than 1 MB";
 }
 
 export function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
-export type DigestSettings = { enabled: boolean; time: string; last_sent: string | null; name: string | null };
+export type DigestSettings = { enabled: boolean; time: string; last_sent: string | null };
 export type Digest = { title: string; body: string };
-let sampleDigest: DigestSettings = { enabled: true, time: "08:00", last_sent: null, name: null };
+let sampleDigest: DigestSettings = { enabled: true, time: "08:00", last_sent: null };
 
 export async function getDigestSettings(): Promise<DigestSettings> {
   return inTauri ? invoke("get_digest_settings") : sampleDigest;
 }
 
-export async function setDigestSettings(enabled: boolean, time: string, name: string | null): Promise<DigestSettings> {
-  if (inTauri) return invoke("set_digest_settings", { enabled, time, name });
-  sampleDigest = { ...sampleDigest, enabled, time, name };
+export async function setDigestSettings(enabled: boolean, time: string): Promise<DigestSettings> {
+  if (inTauri) return invoke("set_digest_settings", { enabled, time });
+  sampleDigest = { ...sampleDigest, enabled, time };
   return sampleDigest;
 }
 
@@ -123,15 +159,53 @@ export async function sendDigestNow(): Promise<Digest> {
   return { title: "Good morning! Health score 72", body: "3 new files in Downloads to sort. 48 GB free on Main disk. 1 thing to look at: lots of old temporary files." };
 }
 
+export type Fact = { id: number; text: string; created_at: number };
+export type Memory = { name: string | null; facts: Fact[]; stored_in: string | null };
+let sampleMemory: Memory = { name: null, facts: [], stored_in: null };
+
+export async function getMemory(): Promise<Memory> {
+  return inTauri ? invoke("get_memory") : sampleMemory;
+}
+
+export async function setName(name: string | null): Promise<Memory> {
+  if (inTauri) return invoke("set_name", { name });
+  return (sampleMemory = { ...sampleMemory, name });
+}
+
+export async function addFact(text: string): Promise<Memory> {
+  if (inTauri) return invoke("add_fact", { text });
+  return (sampleMemory = { ...sampleMemory, facts: [{ id: Date.now(), text, created_at: Date.now() / 1000 }, ...sampleMemory.facts] });
+}
+
+export async function updateFact(id: number, text: string): Promise<Memory> {
+  if (inTauri) return invoke("update_fact", { id, text });
+  return (sampleMemory = { ...sampleMemory, facts: sampleMemory.facts.map((f) => (f.id === id ? { ...f, text } : f)) });
+}
+
+export async function deleteFact(id: number): Promise<Memory> {
+  if (inTauri) return invoke("delete_fact", { id });
+  return (sampleMemory = { ...sampleMemory, facts: sampleMemory.facts.filter((f) => f.id !== id) });
+}
+
+export async function resetMemory(): Promise<Memory> {
+  if (inTauri) return invoke("reset_memory");
+  return (sampleMemory = { name: null, facts: [], stored_in: null });
+}
+
+export async function importOldMemory(name: string | null, facts: string[]): Promise<Memory> {
+  return inTauri ? invoke("import_old_memory", { name, facts }) : sampleMemory;
+}
+
 export type BrainIntent =
   | { kind: "job"; job: string; reply: string }
   | { kind: "learn"; fact: string; reply: string }
   | { kind: "name"; name: string; reply: string }
   | { kind: "chat"; reply: string };
 
-/** Asks the local AI model. Null means it isn't available; use the built-in rules. */
-export async function askPip(text: string, model: string, name: string | null, facts: string[]): Promise<BrainIntent | null> {
-  return inTauri ? invoke("ask_pip", { text, model, name, facts }) : null;
+/** Asks the local AI model. Null means it isn't available; use the built-in rules.
+ *  Facts and names the model picks up are checked and stored by the backend. */
+export async function askPip(text: string): Promise<BrainIntent | null> {
+  return inTauri ? invoke("ask_pip", { text }) : null;
 }
 
 export async function localAiAvailable(): Promise<boolean> {

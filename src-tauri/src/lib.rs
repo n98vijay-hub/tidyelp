@@ -1,16 +1,21 @@
+use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-use tidyelp_core::organizer::{self, MoveRecord, Suggestion};
 use tauri::Manager;
 use tauri_plugin_notification::NotificationExt;
-use tidyelp_core::{antivirus, brain, digest, problems, storage, system};
-
-/// Moves made this session, newest last, so any can be undone.
-#[derive(Default)]
-struct UndoLog(Mutex<Vec<MoveRecord>>);
+use tidyelp_core::actions::{self, FilingRoots};
+use tidyelp_core::db::{Db, Entry, Fact};
+use tidyelp_core::{antivirus, brain, cloud, digest, organizer, problems, storage, system};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The local database. Every command that reads or changes it locks it briefly.
+struct Store(Mutex<Db>);
+
+fn db<'a>(state: &'a tauri::State<'_, Store>) -> Result<MutexGuard<'a, Db>, String> {
+    state.0.lock().map_err(|_| "Pip's database is busy after an error. Restart Tidyelp.".to_string())
+}
 
 fn downloads_dir() -> Result<PathBuf, String> {
     dirs::download_dir().ok_or_else(|| "Could not find your Downloads folder".to_string())
@@ -18,6 +23,19 @@ fn downloads_dir() -> Result<PathBuf, String> {
 
 fn documents_dir() -> Result<PathBuf, String> {
     dirs::document_dir().ok_or_else(|| "Could not find your Documents folder".to_string())
+}
+
+/// Where filed items may go. Private files go to "Tidyelp Private" in the home
+/// folder when Documents syncs to a cloud service and the home folder doesn't.
+fn filing_roots() -> Result<FilingRoots, String> {
+    let home = dirs::home_dir();
+    let documents = documents_dir()?;
+    let documents_syncs_to = cloud::provider(&documents, home.as_deref());
+    let private = home
+        .as_ref()
+        .map(|h| h.join("Tidyelp Private"))
+        .filter(|p| cloud::provider(p, home.as_deref()).is_none());
+    Ok(FilingRoots { documents, documents_syncs_to, private })
 }
 
 /// The folders Pip looks after for storage cleanup.
@@ -28,52 +46,74 @@ fn user_folders() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Folders files may be moved between or restored into.
+fn undo_roots() -> Vec<PathBuf> {
+    let mut roots = user_folders();
+    if let Ok(f) = filing_roots() {
+        roots.extend(f.private);
+    }
+    roots
+}
+
 #[tauri::command(async)]
 fn system_status() -> Result<system::Status, String> {
     system::status()
 }
 
-/// Looks at Downloads and returns a suggestion per file. Moves nothing.
+// ---- Tidy my downloads ----
+
+/// Looks at Downloads and returns a suggestion per file, each with an ID. Moves nothing.
 #[tauri::command(async)]
-fn scan_downloads() -> Result<Vec<Suggestion>, String> {
-    organizer::scan(&downloads_dir()?).map_err(|e| e.to_string())
+fn scan_downloads(state: tauri::State<Store>) -> Result<Vec<actions::OrganizeItem>, String> {
+    let found = organizer::scan(&downloads_dir()?).map_err(|e| e.to_string())?;
+    actions::register_organize(&*db(&state)?, &found, &filing_roots()?)
 }
 
-/// Files one suggestion the user approved. Only files from Downloads are accepted.
-#[tauri::command]
-fn apply_suggestion(path: PathBuf, log: tauri::State<UndoLog>) -> Result<MoveRecord, String> {
-    let downloads = downloads_dir()?;
-    if path.parent() != Some(downloads.as_path()) {
-        return Err("Pip only files things from your Downloads folder for now".into());
-    }
-    let s = organizer::classify(&path);
-    let rec = organizer::apply(&s, &documents_dir()?).map_err(|e| e.to_string())?;
-    log.0.lock().map_err(|e| e.to_string())?.push(rec.clone());
-    Ok(rec)
+/// Files one item the user approved, by the ID the scan gave it.
+#[tauri::command(async)]
+fn file_item(id: i64, state: tauri::State<Store>) -> Result<actions::Done, String> {
+    actions::file_item(&*db(&state)?, id, &downloads_dir()?, &filing_roots()?)
 }
 
-/// Undoes the most recent move.
-#[tauri::command]
-fn undo_last(log: tauri::State<UndoLog>) -> Result<Option<PathBuf>, String> {
-    let mut moves = log.0.lock().map_err(|e| e.to_string())?;
-    match moves.pop() {
-        Some(rec) => organizer::undo(&rec).map(Some).map_err(|e| e.to_string()),
+// ---- History and undo ----
+
+#[tauri::command(async)]
+fn history(state: tauri::State<Store>) -> Result<Vec<Entry>, String> {
+    db(&state)?.history(50).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn undo_entry(id: i64, state: tauri::State<Store>) -> Result<actions::Undone, String> {
+    actions::undo(&*db(&state)?, id, &undo_roots())
+}
+
+/// Undoes the most recent file move, even after a restart.
+#[tauri::command(async)]
+fn undo_last(state: tauri::State<Store>) -> Result<Option<actions::Undone>, String> {
+    let store = db(&state)?;
+    match store.last_undoable_move().map_err(|e| e.to_string())? {
+        Some(e) => actions::undo(&store, e.id, &undo_roots()).map(Some),
         None => Ok(None),
     }
 }
 
-/// Duplicates, installers older than 30 days in Downloads, and files over 1 GB.
+// ---- Free up space ----
+
+/// Duplicates, installers older than 30 days in Downloads, and files over 1 GB, each with an ID.
 #[tauri::command(async)]
-fn storage_report() -> Result<storage::Report, String> {
+fn storage_report(state: tauri::State<Store>) -> Result<actions::SpaceView, String> {
     let downloads = downloads_dir().ok();
-    Ok(storage::analyze(&user_folders(), downloads.as_deref(), 30 * DAY, 1024 * 1024 * 1024))
+    let report = storage::analyze(&user_folders(), downloads.as_deref(), 30 * DAY, 1024 * 1024 * 1024);
+    actions::register_storage(&*db(&state)?, &report)
 }
 
-/// Sends files the user picked to the Trash. Returns bytes moved (freed only once the Trash is emptied).
+/// Sends the items the user ticked to the Trash, by ID. Each is re-checked first.
 #[tauri::command(async)]
-fn trash_files(paths: Vec<PathBuf>) -> Result<u64, String> {
-    storage::move_to_trash(&paths, &user_folders())
+fn trash_items(ids: Vec<i64>, state: tauri::State<Store>) -> Result<actions::TrashOutcome, String> {
+    actions::trash_items(&*db(&state)?, &ids, &user_folders())
 }
+
+// ---- Fix problems ----
 
 #[tauri::command(async)]
 fn find_problems() -> Result<Vec<problems::Problem>, String> {
@@ -84,13 +124,13 @@ fn find_problems() -> Result<Vec<problems::Problem>, String> {
 
 /// Applies a fix after the user said yes. Returns bytes moved to the Trash, where that applies.
 #[tauri::command(async)]
-fn apply_fix(fix: problems::Fix) -> Result<u64, String> {
+fn apply_fix(fix: problems::Fix, state: tauri::State<Store>) -> Result<u64, String> {
     match fix {
         problems::Fix::ClearOldTemp => {
             let temp = std::env::temp_dir();
             let (files, _) = problems::old_temp_files(&temp, 7 * DAY);
             // Some temp files are in use; trash what can be moved and skip the rest.
-            Ok(files.iter().filter_map(|f| storage::move_to_trash(std::slice::from_ref(f), std::slice::from_ref(&temp)).ok()).sum())
+            Ok(actions::trash_paths(&*db(&state)?, &files, std::slice::from_ref(&temp))?.moved_bytes)
         }
         problems::Fix::FreeSpace => Err("Open Free up space to choose what to remove".into()),
     }
@@ -112,13 +152,116 @@ fn scan_for_viruses() -> Result<antivirus::ScanResult, String> {
     Ok(antivirus::scan(&recent))
 }
 
+// ---- Pip's memory (what Pip knows about the user) ----
+
+#[derive(Serialize)]
+struct Memory {
+    name: Option<String>,
+    facts: Vec<Fact>,
+    /// Where this is stored, so the user can see it.
+    stored_in: Option<PathBuf>,
+}
+
+fn memory(store: &Db, app: &tauri::AppHandle) -> Result<Memory, String> {
+    Ok(Memory {
+        name: store.pref("name").map_err(|e| e.to_string())?,
+        facts: store.facts().map_err(|e| e.to_string())?,
+        stored_in: db_path(app),
+    })
+}
+
+#[tauri::command(async)]
+fn get_memory(app: tauri::AppHandle, state: tauri::State<Store>) -> Result<Memory, String> {
+    memory(&*db(&state)?, &app)
+}
+
+#[tauri::command(async)]
+fn set_name(name: Option<String>, app: tauri::AppHandle, state: tauri::State<Store>) -> Result<Memory, String> {
+    let store = db(&state)?;
+    let clean = match name.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(n) => Some(brain::clean_name(n).ok_or("Use letters only for your name")?),
+    };
+    store.set_pref("name", clean.as_deref()).map_err(|e| e.to_string())?;
+    memory(&store, &app)
+}
+
+#[tauri::command(async)]
+fn add_fact(text: String, app: tauri::AppHandle, state: tauri::State<Store>) -> Result<Memory, String> {
+    let store = db(&state)?;
+    let fact = brain::clean_fact(&text).ok_or("Pip doesn't remember private details like numbers, emails or passwords")?;
+    store.add_fact(&fact).map_err(|e| e.to_string())?;
+    memory(&store, &app)
+}
+
+#[tauri::command(async)]
+fn update_fact(id: i64, text: String, app: tauri::AppHandle, state: tauri::State<Store>) -> Result<Memory, String> {
+    let store = db(&state)?;
+    let fact = brain::clean_fact(&text).ok_or("Pip doesn't remember private details like numbers, emails or passwords")?;
+    store.update_fact(id, &fact).map_err(|e| e.to_string())?;
+    memory(&store, &app)
+}
+
+#[tauri::command(async)]
+fn delete_fact(id: i64, app: tauri::AppHandle, state: tauri::State<Store>) -> Result<Memory, String> {
+    let store = db(&state)?;
+    store.delete_fact(id).map_err(|e| e.to_string())?;
+    memory(&store, &app)
+}
+
+#[tauri::command(async)]
+fn reset_memory(app: tauri::AppHandle, state: tauri::State<Store>) -> Result<Memory, String> {
+    let store = db(&state)?;
+    store.reset_memory().map_err(|e| e.to_string())?;
+    memory(&store, &app)
+}
+
+/// One-time move of what earlier versions kept in the window's local storage.
+/// Ignored once the database has any memory, and every value is re-checked.
+#[tauri::command(async)]
+fn import_old_memory(name: Option<String>, facts: Vec<String>, app: tauri::AppHandle, state: tauri::State<Store>) -> Result<Memory, String> {
+    let store = db(&state)?;
+    let empty = store.pref("name").map_err(|e| e.to_string())?.is_none() && store.facts().map_err(|e| e.to_string())?.is_empty();
+    if empty {
+        if let Some(n) = name.as_deref().and_then(brain::clean_name) {
+            store.set_pref("name", Some(&n)).map_err(|e| e.to_string())?;
+        }
+        for f in facts.iter().rev().take(50).filter_map(|f| brain::clean_fact(f)) {
+            store.add_fact(&f).map_err(|e| e.to_string())?;
+        }
+    }
+    memory(&store, &app)
+}
+
 // ---- Pip's AI brain ----
 
-/// Asks the local AI model. None means "use the built-in rules instead".
+/// Asks the local AI model with what Pip knows. If the model wants to
+/// remember something, Rust checks and stores it. None means "use the
+/// built-in rules instead".
 #[tauri::command(async)]
-fn ask_pip(text: String, model: String, name: Option<String>, facts: Vec<String>) -> Option<brain::Intent> {
+fn ask_pip(text: String, state: tauri::State<Store>) -> Result<Option<brain::Intent>, String> {
     let text: String = text.chars().take(500).collect();
-    brain::ask_local(&model, &text, name.as_deref(), &facts)
+    let (name, facts) = {
+        let store = db(&state)?;
+        let facts: Vec<String> = store.facts().map_err(|e| e.to_string())?.into_iter().map(|f| f.text).collect();
+        (store.pref("name").map_err(|e| e.to_string())?, facts)
+    };
+    let intent = brain::ask_local(brain::DEFAULT_MODEL, &text, name.as_deref(), &facts);
+    let store = db(&state)?;
+    match &intent {
+        Some(brain::Intent::Learn { fact, .. }) => {
+            if let Some(f) = brain::clean_fact(fact) {
+                store.add_fact(&f).map_err(|e| e.to_string())?;
+            }
+        }
+        Some(brain::Intent::Name { name, .. }) => {
+            if let Some(n) = brain::clean_name(name) {
+                store.set_pref("name", Some(&n)).map_err(|e| e.to_string())?;
+            }
+        }
+        _ => {}
+    }
+    Ok(intent)
 }
 
 #[tauri::command(async)]
@@ -135,6 +278,10 @@ fn settings_path(app: &tauri::AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("settings.json"))
 }
 
+fn db_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("tidyelp.db"))
+}
+
 fn load_settings(app: &tauri::AppHandle) -> digest::Settings {
     settings_path(app)
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -142,12 +289,20 @@ fn load_settings(app: &tauri::AppHandle) -> digest::Settings {
         .unwrap_or_default()
 }
 
+/// Writes to a temporary file first, then swaps it in, so a crash can't
+/// leave a half-written settings file.
 fn save_settings(app: &tauri::AppHandle, s: &digest::Settings) -> Result<(), String> {
     let p = settings_path(app).ok_or("No config folder")?;
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(p, serde_json::to_string_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+}
+
+fn user_name(app: &tauri::AppHandle) -> Option<String> {
+    app.state::<Store>().0.lock().ok().and_then(|d| d.pref("name").ok().flatten())
 }
 
 fn build_digest(name: Option<&str>) -> Result<digest::Digest, String> {
@@ -173,7 +328,6 @@ fn set_digest_settings(
     state: tauri::State<DigestSettings>,
     enabled: bool,
     time: String,
-    name: Option<String>,
 ) -> Result<digest::Settings, String> {
     if digest::parse_time(&time).is_none() {
         return Err("Use a time like 08:00".into());
@@ -181,7 +335,6 @@ fn set_digest_settings(
     let mut s = state.0.lock().map_err(|e| e.to_string())?;
     s.enabled = enabled;
     s.time = time;
-    s.name = name;
     save_settings(&app, &s)?;
     Ok(s.clone())
 }
@@ -189,8 +342,7 @@ fn set_digest_settings(
 /// Sends the morning update right now, so the user can see what it looks like.
 #[tauri::command(async)]
 fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
-    let name = app.state::<DigestSettings>().0.lock().map_err(|e| e.to_string())?.name.clone();
-    let d = build_digest(name.as_deref())?;
+    let d = build_digest(user_name(&app).as_deref())?;
     notify(&app, &d)?;
     Ok(d)
 }
@@ -210,12 +362,11 @@ fn start_digest_timer(app: tauri::AppHandle) {
                 .state::<DigestSettings>()
                 .0
                 .lock()
-                .map(|s| digest::due(&s, &today, minutes).then(|| s.name.clone()))
-                .ok()
-                .flatten()
-                .filter(|_| digest::may_retry(last_failure.as_ref(), &today, minutes));
-            if let Some(name) = due {
-                match build_digest(name.as_deref()).and_then(|d| notify(&app, &d)) {
+                .map(|s| digest::due(&s, &today, minutes))
+                .unwrap_or(false)
+                && digest::may_retry(last_failure.as_ref(), &today, minutes);
+            if due {
+                match build_digest(user_name(&app).as_deref()).and_then(|d| notify(&app, &d)) {
                     Ok(()) => {
                         last_failure = None;
                         if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
@@ -236,23 +387,46 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(UndoLog::default())
         .setup(|app| {
             let handle = app.handle().clone();
-            app.manage(DigestSettings(Mutex::new(load_settings(&handle))));
+            let path = db_path(&handle).ok_or("No app data folder")?;
+            let store = Db::open(&path)?;
+            // Settle anything a crash left half-done before the user sees history.
+            let _ = actions::recover(&store);
+            let mut settings = load_settings(&handle);
+            // Earlier versions kept the name in settings.json; move it to the database.
+            if let Some(n) = settings.name.take() {
+                if store.pref("name")?.is_none()
+                    && let Some(clean) = brain::clean_name(&n)
+                {
+                    store.set_pref("name", Some(&clean))?;
+                }
+                let _ = save_settings(&handle, &settings);
+            }
+            app.manage(Store(Mutex::new(store)));
+            app.manage(DigestSettings(Mutex::new(settings)));
             start_digest_timer(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             system_status,
             scan_downloads,
-            apply_suggestion,
+            file_item,
+            history,
+            undo_entry,
             undo_last,
             storage_report,
-            trash_files,
+            trash_items,
             find_problems,
             apply_fix,
             scan_for_viruses,
+            get_memory,
+            set_name,
+            add_fact,
+            update_fact,
+            delete_fact,
+            reset_memory,
+            import_old_memory,
             get_digest_settings,
             set_digest_settings,
             send_digest_now,

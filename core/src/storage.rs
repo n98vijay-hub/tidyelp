@@ -1,11 +1,12 @@
 //! Finds space that can be freed: duplicate files, old installers and very
-//! large files. Removal always goes to the system Trash, so it can be undone.
+//! large files. This module only looks; removal goes through `actions`, which
+//! re-checks each file and sends it to the system Trash.
 
+use crate::cloud;
+use crate::safefs::{self, Fingerprint};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -13,14 +14,18 @@ use std::time::{Duration, SystemTime};
 pub struct FileItem {
     pub path: PathBuf,
     pub size: u64,
+    #[serde(skip)]
+    pub fp: Fingerprint,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DuplicateGroup {
-    /// The copy to keep: the oldest one.
-    pub keep: PathBuf,
-    /// Exact copies that can go to the Trash.
-    pub extra: Vec<FileItem>,
+    #[serde(skip)]
+    pub sha256: String,
+    pub size: u64,
+    /// Every copy. The first is the suggested one to keep: a copy outside
+    /// Downloads if there is one, otherwise the oldest.
+    pub copies: Vec<FileItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -30,17 +35,22 @@ pub struct Report {
     pub large_files: Vec<FileItem>,
     pub duplicate_bytes: u64,
     pub installer_bytes: u64,
+    /// Cloud files that aren't downloaded. Skipped, so scanning doesn't download them.
+    pub skipped_online_only: usize,
 }
 
 const INSTALLER_EXT: &[&str] = &["exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage"];
 const MAX_FILES: usize = 50_000;
 
-/// Walks `dir` (not following links), skipping hidden folders. Stops at MAX_FILES.
-pub(crate) fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+/// Walks `dir` (not following links), skipping hidden folders and cloud files
+/// that aren't on this computer. Stops at MAX_FILES. Returns how many
+/// online-only files were skipped.
+pub(crate) fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> usize {
+    let mut skipped = 0;
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
     for e in entries.flatten() {
         if out.len() >= MAX_FILES {
-            return;
+            return skipped;
         }
         let path = e.path();
         let hidden = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
@@ -49,35 +59,30 @@ pub(crate) fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) {
             continue;
         }
         if meta.is_dir() {
-            walk(&path, out);
+            skipped += walk(&path, out);
         } else if meta.is_file() {
-            out.push((path, meta));
+            if cloud::online_only(&meta) {
+                skipped += 1;
+            } else {
+                out.push((path, meta));
+            }
         }
     }
+    skipped
 }
 
-fn hash(path: &Path) -> Option<[u8; 32]> {
-    let mut f = fs::File::open(path).ok()?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Some(h.finalize().into())
+fn item(path: &Path, meta: &fs::Metadata) -> FileItem {
+    FileItem { path: path.to_path_buf(), size: meta.len(), fp: safefs::fingerprint(meta) }
 }
 
 /// Scans the given folders. `downloads` is checked for installers older than
 /// `installer_age`; files over `large_bytes` are listed as large.
 pub fn analyze(folders: &[PathBuf], downloads: Option<&Path>, installer_age: Duration, large_bytes: u64) -> Report {
     let mut files = Vec::new();
-    for d in folders {
-        walk(d, &mut files);
-    }
     let mut report = Report::default();
+    for d in folders {
+        report.skipped_online_only += walk(d, &mut files);
+    }
 
     // Duplicates: group by size first (cheap), then hash only same-size files.
     let mut by_size: HashMap<u64, Vec<&(PathBuf, fs::Metadata)>> = HashMap::new();
@@ -85,21 +90,21 @@ pub fn analyze(folders: &[PathBuf], downloads: Option<&Path>, installer_age: Dur
         by_size.entry(f.1.len()).or_default().push(f);
     }
     for (size, group) in by_size.into_iter().filter(|(_, g)| g.len() > 1) {
-        let mut by_hash: HashMap<[u8; 32], Vec<&(PathBuf, fs::Metadata)>> = HashMap::new();
+        let mut by_hash: HashMap<String, Vec<&(PathBuf, fs::Metadata)>> = HashMap::new();
         for f in group {
-            if let Some(h) = hash(&f.0) {
+            if let Ok(h) = safefs::sha256(&f.0) {
                 by_hash.entry(h).or_default().push(f);
             }
         }
-        for (_, mut same) in by_hash.into_iter().filter(|(_, g)| g.len() > 1) {
-            same.sort_by_key(|(p, m)| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), p.clone()));
-            let keep = same[0].0.clone();
-            let extra: Vec<FileItem> = same[1..].iter().map(|(p, _)| FileItem { path: p.clone(), size }).collect();
-            report.duplicate_bytes += size * extra.len() as u64;
-            report.duplicates.push(DuplicateGroup { keep, extra });
+        for (sha256, mut same) in by_hash.into_iter().filter(|(_, g)| g.len() > 1) {
+            let in_downloads = |p: &Path| downloads.is_some_and(|d| p.starts_with(d));
+            same.sort_by_key(|(p, m)| (in_downloads(p), m.modified().unwrap_or(SystemTime::UNIX_EPOCH), p.clone()));
+            let copies: Vec<FileItem> = same.iter().map(|(p, m)| item(p, m)).collect();
+            report.duplicate_bytes += size * (copies.len() as u64 - 1);
+            report.duplicates.push(DuplicateGroup { sha256, size, copies });
         }
     }
-    report.duplicates.sort_by(|a, b| b.extra.len().cmp(&a.extra.len()).then(a.keep.cmp(&b.keep)));
+    report.duplicates.sort_by(|a, b| (b.size * b.copies.len() as u64).cmp(&(a.size * a.copies.len() as u64)).then(a.copies[0].path.cmp(&b.copies[0].path)));
 
     let now = SystemTime::now();
     for (path, meta) in &files {
@@ -108,31 +113,15 @@ pub fn analyze(folders: &[PathBuf], downloads: Option<&Path>, installer_age: Dur
         let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= installer_age);
         if in_downloads && old && INSTALLER_EXT.contains(&ext.as_str()) {
             report.installer_bytes += meta.len();
-            report.old_installers.push(FileItem { path: path.clone(), size: meta.len() });
+            report.old_installers.push(item(path, meta));
         }
         if meta.len() >= large_bytes {
-            report.large_files.push(FileItem { path: path.clone(), size: meta.len() });
+            report.large_files.push(item(path, meta));
         }
     }
     report.large_files.sort_by_key(|f| std::cmp::Reverse(f.size));
     report.large_files.truncate(20);
     report
-}
-
-/// Sends files to the system Trash. Only paths inside one of `allowed_roots` are accepted.
-/// Returns the bytes moved. Disk space only comes back once the Trash is emptied.
-pub fn move_to_trash(paths: &[PathBuf], allowed_roots: &[PathBuf]) -> Result<u64, String> {
-    let mut moved = 0;
-    for p in paths {
-        let canon = p.canonicalize().map_err(|e| format!("{}: {e}", p.display()))?;
-        let ok = allowed_roots.iter().filter_map(|r| r.canonicalize().ok()).any(|r| canon.starts_with(&r));
-        if !ok {
-            return Err(format!("{} is outside the folders Pip looks after", p.display()));
-        }
-        moved += fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
-    }
-    trash::delete_all(paths).map_err(|e| e.to_string())?;
-    Ok(moved)
 }
 
 #[cfg(test)]
@@ -157,8 +146,19 @@ mod tests {
         write(d.path(), ".hidden/a.jpg", b"same picture");
         let r = analyze(&[d.path().to_path_buf()], None, Duration::ZERO, u64::MAX);
         assert_eq!(r.duplicates.len(), 1);
-        assert_eq!(r.duplicates[0].extra.len(), 1);
+        assert_eq!(r.duplicates[0].copies.len(), 2);
         assert_eq!(r.duplicate_bytes, 12);
+    }
+
+    #[test]
+    fn suggests_keeping_the_copy_outside_downloads() {
+        let d = tempfile::tempdir().unwrap();
+        let downloads = d.path().join("Downloads");
+        write(&downloads, "older.pdf", b"same doc");
+        std::thread::sleep(Duration::from_millis(20));
+        write(d.path(), "Documents/filed.pdf", b"same doc");
+        let r = analyze(&[d.path().to_path_buf()], Some(&downloads), Duration::ZERO, u64::MAX);
+        assert!(r.duplicates[0].copies[0].path.ends_with("Documents/filed.pdf"));
     }
 
     #[test]
@@ -180,15 +180,5 @@ mod tests {
         write(d.path(), "setup.exe", b"installer");
         let r = analyze(&[d.path().to_path_buf()], Some(d.path()), Duration::from_secs(3600), u64::MAX);
         assert!(r.old_installers.is_empty());
-    }
-
-    #[test]
-    fn trash_refuses_paths_outside_roots() {
-        let inside = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let p = write(outside.path(), "x.txt", b"x");
-        let err = move_to_trash(std::slice::from_ref(&p), &[inside.path().to_path_buf()]).unwrap_err();
-        assert!(err.contains("outside"));
-        assert!(p.exists());
     }
 }
