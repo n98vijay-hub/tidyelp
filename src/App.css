@@ -94,3 +94,8 @@ button, input, select { font: inherit; }
 .row > span.grow { flex: 1; min-width: 0; }
 .list li form.row label { flex-basis: 100%; }
 .list li form.row input { min-width: 120px; }
+.plan-ask input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 12px; border: 2px solid var(--line); }
+.plan .actions { display: flex; gap: 16px; align-items: center; }
+.plan .actions .link { margin-top: 12px; }
+.dropped { font-size: 13px; color: #9a3412; margin: 8px 0; }
+.dropped ul { margin: 6px 0 0; padding-left: 18px; }

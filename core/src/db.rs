@@ -266,6 +266,13 @@ impl Db {
         rows.collect()
     }
 
+    /// Entries of one batch, newest first.
+    pub fn batch_entries(&self, batch: i64) -> Result<Vec<Entry>> {
+        let mut st = self.conn.prepare(&format!("{ENTRY_SELECT} WHERE batch = ?1 ORDER BY id DESC"))?;
+        let rows = st.query_map([batch], Entry::from_row)?;
+        rows.collect()
+    }
+
     pub fn pending(&self) -> Result<Vec<Entry>> {
         let mut st = self
             .conn

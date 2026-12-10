@@ -278,3 +278,32 @@ export async function askPip(text: string): Promise<BrainIntent | null> {
 export async function localAiAvailable(): Promise<boolean> {
   return inTauri ? invoke("local_ai_available") : false;
 }
+
+export type PlanStep = { item_id: number; file_name: string; folder: string; why: string };
+export type Plan = { source: "local_ai" | "rules"; summary: string; steps: PlanStep[]; dropped: string[] };
+export type PlanView = { plan: Plan; items: OrganizeItem[]; note: string | null };
+export type PlanRun = { batch: number; filed: number; failed: [string, string][] };
+export type BatchUndone = { undone: number; failed: [string, string][] };
+
+/** Proposes a plan for Downloads. Moves nothing. */
+export async function makePlan(goal: string, useAi: boolean): Promise<PlanView> {
+  if (inTauri) return invoke("make_plan", { goal, useAi });
+  const steps = sample.filter((s) => !s.sensitive).map((s) => ({ item_id: s.id, file_name: s.file_name, folder: s.destination.split("/").slice(1).join("/"), why: "Pip's suggestion" }));
+  return { plan: { source: "rules", summary: `File ${steps.length} items where Pip suggests.`, steps, dropped: [] }, items: sample, note: useAi ? "Pip's AI isn't running on this computer, so this plan uses Pip's suggestions." : null };
+}
+
+/** Runs the plan steps the user kept, by item ID. */
+export async function runPlan(itemIds: number[]): Promise<PlanRun> {
+  return inTauri ? invoke("run_plan", { itemIds }) : { batch: 1, filed: itemIds.length, failed: [] };
+}
+
+export async function undoPlan(batch: number): Promise<BatchUndone> {
+  return inTauri ? invoke("undo_plan", { batch }) : { undone: 1, failed: [] };
+}
+
+export type PipContext = { lines: string[] };
+
+/** Things Pip can say about this computer, from measured data only. */
+export async function pipContext(): Promise<PipContext> {
+  return inTauri ? invoke("pip_context") : { lines: ["3 files in Downloads to sort."] };
+}
