@@ -122,3 +122,18 @@ export async function sendDigestNow(): Promise<Digest> {
   if (inTauri) return invoke("send_digest_now");
   return { title: "Good morning! Health score 72", body: "3 new files in Downloads to sort. 48 GB free on Main disk. 1 thing to look at: lots of old temporary files." };
 }
+
+export type BrainIntent =
+  | { kind: "job"; job: string; reply: string }
+  | { kind: "learn"; fact: string; reply: string }
+  | { kind: "name"; name: string; reply: string }
+  | { kind: "chat"; reply: string };
+
+/** Asks the local AI model. Null means it isn't available; use the built-in rules. */
+export async function askPip(text: string, model: string, name: string | null, facts: string[]): Promise<BrainIntent | null> {
+  return inTauri ? invoke("ask_pip", { text, model, name, facts }) : null;
+}
+
+export async function localAiAvailable(): Promise<boolean> {
+  return inTauri ? invoke("local_ai_available") : false;
+}

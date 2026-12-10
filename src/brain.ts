@@ -26,6 +26,20 @@ export function understand(text: string): Intent {
   return { kind: "unknown", reply: "I'm still learning that one. I can tidy files, free space, speed things up, fix problems and scan for viruses." };
 }
 
+import type { BrainIntent } from "./api";
+
+const JOB_IDS: Job[] = ["files", "storage", "speed", "scan", "fixes"];
+
+/** Turns the AI model's answer into the same shape the rules produce. */
+export function fromModel(i: BrainIntent): Intent {
+  if (i.kind === "job" && (JOB_IDS as string[]).includes(i.job)) return { kind: "job", job: i.job as Job, reply: i.reply };
+  if (i.kind === "learn") return { kind: "learn", fact: i.fact, reply: i.reply };
+  if (i.kind === "name") return { kind: "name", name: i.name, reply: i.reply };
+  return { kind: "unknown", reply: i.reply };
+}
+
+export const DEFAULT_MODEL = "llama3.2";
+
 const KEY = "tidyelp.memory.v1";
 export type Memory = { name: string | null; facts: string[] };
 

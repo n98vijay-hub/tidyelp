@@ -13,10 +13,11 @@ Tidyelp is a desktop app for Windows and Mac with a friendly 3D elephant named *
 - **Fix problems:** spots a nearly full disk, memory pressure and piles of old temporary files, and fixes what it can after you say yes.
 - **Scan for viruses:** checks this week's downloads with Microsoft Defender (Windows) or ClamAV (Mac, Linux). Pip reports, it never deletes.
 - **Morning update:** a desktop notification each morning (8:00 by default, changeable) with files to sort, free space and anything to look at. If the computer was asleep, it arrives when it wakes up.
+- **Pip's AI:** if [Ollama](https://ollama.com) is installed (`ollama pull llama3.2`), Pip chats with a local AI model: nothing leaves the computer, answers are limited to Pip's own jobs, and identity numbers are never remembered. Without it, Pip uses built-in rules.
 - **Talk to Pip:** simple commands like "my laptop is slow" or "call me Sam". Pip remembers your preferences on this computer.
 - **3D Pip:** breathing, blinking, ear flaps, trunk moves, and different motion while working, talking and celebrating. A **Battery saver** graphics mode is included, and Pip stops drawing when the window is hidden.
 
-Coming next: system-level fixes with a restore point, and the AI model (on this computer, or cloud if the user chooses).
+Coming next: system-level fixes with a restore point, and cloud AI through a Tidyelp account for people who turn it on.
 
 ## The HD Pip model
 

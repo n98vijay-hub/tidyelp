@@ -4,7 +4,7 @@ use std::time::Duration;
 use tidyelp_core::organizer::{self, MoveRecord, Suggestion};
 use tauri::Manager;
 use tauri_plugin_notification::NotificationExt;
-use tidyelp_core::{antivirus, digest, problems, storage, system};
+use tidyelp_core::{antivirus, brain, digest, problems, storage, system};
 
 /// Moves made this session, newest last, so any can be undone.
 #[derive(Default)]
@@ -110,6 +110,20 @@ fn scan_for_viruses() -> Result<antivirus::ScanResult, String> {
         .map(|e| e.path())
         .collect();
     Ok(antivirus::scan(&recent))
+}
+
+// ---- Pip's AI brain ----
+
+/// Asks the local AI model. None means "use the built-in rules instead".
+#[tauri::command(async)]
+fn ask_pip(text: String, model: String, name: Option<String>, facts: Vec<String>) -> Option<brain::Intent> {
+    let text: String = text.chars().take(500).collect();
+    brain::ask_local(&model, &text, name.as_deref(), &facts)
+}
+
+#[tauri::command(async)]
+fn local_ai_available() -> bool {
+    brain::local_available()
 }
 
 // ---- Morning update ----
@@ -233,7 +247,9 @@ pub fn run() {
             scan_for_viruses,
             get_digest_settings,
             set_digest_settings,
-            send_digest_now
+            send_digest_now,
+            ask_pip,
+            local_ai_available
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
