@@ -53,3 +53,5 @@ button, input, select { font: inherit; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 .card h3 { margin: 14px 0 4px; font-size: 15px; }
 .card button.primary { margin-top: 12px; min-height: 44px; padding: 0 16px; border-radius: 12px; border: 0; background: var(--teal); color: #fff; font-weight: 700; cursor: pointer; }
+.row { display: flex; gap: 10px; align-items: center; font-size: 14px; min-height: 40px; }
+.row input[type="time"] { padding: 6px 8px; border-radius: 10px; border: 2px solid var(--line); }

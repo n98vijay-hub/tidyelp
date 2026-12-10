@@ -103,3 +103,22 @@ export function gb(bytes: number): string {
 export function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
+
+export type DigestSettings = { enabled: boolean; time: string; last_sent: string | null; name: string | null };
+export type Digest = { title: string; body: string };
+let sampleDigest: DigestSettings = { enabled: true, time: "08:00", last_sent: null, name: null };
+
+export async function getDigestSettings(): Promise<DigestSettings> {
+  return inTauri ? invoke("get_digest_settings") : sampleDigest;
+}
+
+export async function setDigestSettings(enabled: boolean, time: string, name: string | null): Promise<DigestSettings> {
+  if (inTauri) return invoke("set_digest_settings", { enabled, time, name });
+  sampleDigest = { ...sampleDigest, enabled, time, name };
+  return sampleDigest;
+}
+
+export async function sendDigestNow(): Promise<Digest> {
+  if (inTauri) return invoke("send_digest_now");
+  return { title: "Good morning! Health score 72", body: "3 new files in Downloads to sort. 48 GB free on Main disk. 1 thing to look at: lots of old temporary files." };
+}
