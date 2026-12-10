@@ -8,9 +8,11 @@ description = "Tidyelp's engine: file organizing, sensitive data detection, syst
 dirs = "7"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 sysinfo = "0.40"
 trash = "5.4.0"
+ureq = { version = "3.6.0", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3"

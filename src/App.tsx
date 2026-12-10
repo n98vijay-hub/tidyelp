@@ -2,9 +2,9 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   applyFix, applySuggestion, fileName, findProblems, gb, Problem, scanDownloads, scanForViruses, Status, StorageReport,
   storageReport, Suggestion, systemStatus, trashFiles, undoLast, DigestSettings, getDigestSettings, setDigestSettings,
-  sendDigestNow,
+  sendDigestNow, askPip, localAiAvailable,
 } from "./api";
-import { Job, loadMemory, Memory, saveMemory, understand } from "./brain";
+import { DEFAULT_MODEL, fromModel, Job, loadMemory, Memory, saveMemory, understand } from "./brain";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import "./App.css";
 
@@ -35,10 +35,13 @@ export default function App() {
   const happyTimer = useRef<number | undefined>(undefined);
 
   const [digest, setDigest] = useState<DigestSettings | null>(null);
+  const [localAi, setLocalAi] = useState(false);
+  const [thinking, setThinking] = useState(false);
 
   useEffect(() => saveMemory(memory), [memory]);
   useEffect(() => {
     getDigestSettings().then(setDigest).catch(() => setDigest(null));
+    localAiAvailable().then(setLocalAi).catch(() => setLocalAi(false));
   }, []);
   // Keep the name Pip uses in the morning update in step with what Pip learned.
   useEffect(() => {
@@ -174,15 +177,29 @@ export default function App() {
     say(back ? "Done, I put it back where it was." : "There's nothing to undo yet.");
   }
 
-  function send(e: FormEvent) {
+  async function send(e: FormEvent) {
     e.preventDefault();
     const text = draft.trim();
-    if (!text) return;
+    if (!text || thinking) return;
     setDraft("");
-    const intent = understand(text);
-    setChat((c) => [...c, { from: "me", text }, { from: "pip", text: intent.reply }]);
+    setChat((c) => [...c, { from: "me", text }]);
+    let intent = understand(text);
+    if (localAi) {
+      setThinking(true);
+      setMood("talk");
+      setSpeech("Hmm, let me think…");
+      try {
+        const answer = await askPip(text, DEFAULT_MODEL, memory.name, memory.facts);
+        if (answer) intent = fromModel(answer);
+      } catch {
+        /* keep the rules' answer */
+      } finally {
+        setThinking(false);
+      }
+    }
+    setChat((c) => [...c, { from: "pip", text: intent.reply }]);
     if (intent.kind === "name") setMemory((m) => ({ ...m, name: intent.name, facts: [`Likes to be called ${intent.name}`, ...m.facts] }));
-    if (intent.kind === "learn") setMemory((m) => ({ ...m, facts: [intent.fact, ...m.facts.filter((f) => f !== intent.fact)] }));
+    if (intent.kind === "learn") setMemory((m) => ({ ...m, facts: [intent.fact, ...m.facts.filter((f) => f !== intent.fact)].slice(0, 30) }));
     say(intent.reply);
     if (intent.kind === "job") runJob(intent.job);
   }
@@ -316,6 +333,11 @@ export default function App() {
 
           <div className="card chat">
             <h2>Talk to Pip</h2>
+            <p className="hint">
+              {localAi
+                ? "Pip's AI is running on this computer. Nothing you say leaves it."
+                : "Pip understands simple requests. For full conversations, install Ollama and run: ollama pull llama3.2"}
+            </p>
             <div className="lines">
               {chat.map((l, i) => (
                 <p key={i} className={l.from}>

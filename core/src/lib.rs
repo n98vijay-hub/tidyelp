@@ -8,3 +8,4 @@ pub mod antivirus;
 pub mod problems;
 pub mod storage;
 pub mod digest;
+pub mod brain;
