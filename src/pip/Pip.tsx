@@ -11,6 +11,8 @@ import { ContactShadows, Environment, Lightformer, useAnimations, useGLTF } from
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import type { Pose } from "./director";
+import { blinkAt, BlinkState, gazeAngles, reachTrunk, scheduleBlink, TRUNK, Vec3 } from "./controllers";
+import { findRig, JointName, PipRig, trunkChain } from "./rig";
 
 /** Pip's poses from the behaviour director, plus "talk" while chatting.
  *  "happy" is the older name for "celebrate". */
@@ -53,6 +55,11 @@ function ArtistPip({ mood }: { mood: Mood }) {
   const { scene, animations } = useGLTF(MODEL_URL, false, false);
   const { actions } = useAnimations(animations, group);
   useEffect(() => {
+    // Tell the artist (in the dev console) which rig joints the controllers can't find.
+    const { missing } = findRig(scene);
+    if (missing.length) console.warn(`pip.glb is missing rig joints: ${missing.join(", ")}`);
+  }, [scene]);
+  useEffect(() => {
     const name = CLIPS[mood].find((c) => actions[c]);
     const action = name ? actions[name] : null;
     action?.reset().fadeIn(0.3).play();
@@ -63,7 +70,6 @@ function ArtistPip({ mood }: { mood: Mood }) {
   return <primitive ref={group} object={scene} />;
 }
 
-/** Stand-in Pip made from simple shapes, animated in code. */
 /** Where each part of the stand-in heads for a pose. Pip blends toward these
  *  every frame, so poses flow into each other instead of snapping. */
 type Target = {
@@ -72,32 +78,46 @@ type Target = {
   turnY: number; // turn toward something
   lift: number; // height above the ground
   ears: number; // ear spread: 0.35 normal, higher = out, lower = droop
-  trunk: number; // trunk angle: 0 down, negative = raised
-  gazeY: number; // eyes up (+) or down
+  reachZ: number; // where the trunk tip reaches: forward from the trunk's base
+  reachY: number; // ...and up (negative = down)
 };
 
-const TARGETS: Record<Mood, Target> = {
-  idle: { tiltZ: 0, leanX: 0, turnY: 0, lift: 0, ears: 0.35, trunk: 0, gazeY: 0 },
-  talk: { tiltZ: 0, leanX: 0.03, turnY: 0, lift: 0, ears: 0.4, trunk: -0.15, gazeY: 0 },
-  observe: { tiltZ: 0.03, leanX: 0.04, turnY: 0.35, lift: 0, ears: 0.15, trunk: -0.2, gazeY: 0 },
-  think: { tiltZ: 0.14, leanX: 0, turnY: -0.1, lift: 0, ears: 0.3, trunk: -1.25, gazeY: 0.035 },
-  wait_ask: { tiltZ: 0.05, leanX: 0.07, turnY: 0, lift: 0, ears: 0.45, trunk: -0.55, gazeY: 0 },
-  work: { tiltZ: 0, leanX: 0.08, turnY: 0, lift: 0, ears: 0.35, trunk: -0.9, gazeY: -0.02 },
-  verify: { tiltZ: 0, leanX: 0.05, turnY: 0.08, lift: 0, ears: 0.3, trunk: -1.05, gazeY: -0.01 },
-  celebrate: { tiltZ: 0, leanX: -0.04, turnY: 0, lift: 0, ears: 0.6, trunk: -1.4, gazeY: 0.02 },
-  happy: { tiltZ: 0, leanX: -0.04, turnY: 0, lift: 0, ears: 0.6, trunk: -1.4, gazeY: 0.02 },
-  sad: { tiltZ: -0.05, leanX: 0.1, turnY: 0, lift: -0.03, ears: 0.05, trunk: 0.25, gazeY: -0.03 },
-  alert: { tiltZ: 0, leanX: -0.05, turnY: 0.3, lift: 0.04, ears: 0.9, trunk: -0.3, gazeY: 0.01 },
-  recover: { tiltZ: 0, leanX: 0.06, turnY: -0.25, lift: 0, ears: 0.35, trunk: -0.95, gazeY: -0.02 },
+/** Where Pip looks for each pose, in the scene (the camera is the user). */
+const LOOK: Record<string, Vec3> = {
+  user: [0, 1.5, 6.4],
+  up: [0.4, 4.5, 3],
+  work: [0, 0.6, 2.2],
+  side: [2.2, 1.4, 3],
+  down: [0, 0.2, 2.5],
 };
 
+const TARGETS: Record<Mood, Target & { look: keyof typeof LOOK }> = {
+  idle: { tiltZ: 0, leanX: 0, turnY: 0, lift: 0, ears: 0.35, reachZ: 0.12, reachY: -0.62, look: "user" },
+  talk: { tiltZ: 0, leanX: 0.03, turnY: 0, lift: 0, ears: 0.4, reachZ: 0.2, reachY: -0.56, look: "user" },
+  observe: { tiltZ: 0.03, leanX: 0.04, turnY: 0.35, lift: 0, ears: 0.15, reachZ: 0.25, reachY: -0.52, look: "side" },
+  think: { tiltZ: 0.14, leanX: 0, turnY: -0.1, lift: 0, ears: 0.3, reachZ: 0.2, reachY: -0.22, look: "up" },
+  wait_ask: { tiltZ: 0.05, leanX: 0.07, turnY: 0, lift: 0, ears: 0.45, reachZ: 0.42, reachY: -0.42, look: "user" },
+  work: { tiltZ: 0, leanX: 0.08, turnY: 0, lift: 0, ears: 0.35, reachZ: 0.5, reachY: -0.38, look: "work" },
+  verify: { tiltZ: 0, leanX: 0.05, turnY: 0.08, lift: 0, ears: 0.3, reachZ: 0.48, reachY: -0.15, look: "work" },
+  celebrate: { tiltZ: 0, leanX: -0.04, turnY: 0, lift: 0, ears: 0.6, reachZ: 0.32, reachY: 0.22, look: "user" },
+  happy: { tiltZ: 0, leanX: -0.04, turnY: 0, lift: 0, ears: 0.6, reachZ: 0.32, reachY: 0.22, look: "user" },
+  sad: { tiltZ: -0.05, leanX: 0.1, turnY: 0, lift: -0.03, ears: 0.05, reachZ: 0.04, reachY: -0.64, look: "down" },
+  alert: { tiltZ: 0, leanX: -0.05, turnY: 0.3, lift: 0.04, ears: 0.9, reachZ: 0.3, reachY: -0.5, look: "side" },
+  recover: { tiltZ: 0, leanX: 0.06, turnY: -0.25, lift: 0, ears: 0.35, reachZ: 0.48, reachY: -0.3, look: "work" },
+};
+
+const FIELDS = ["tiltZ", "leanX", "turnY", "lift", "ears", "reachZ", "reachY"] as const;
+
+/** Code-built stand-in with the artist rig's joint names (see rig.ts), driven
+ *  by the same controllers the artist model will use. A prototype, not the final look. */
 function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean }) {
   const root = useRef<THREE.Group>(null);
-  const earL = useRef<THREE.Group>(null);
-  const earR = useRef<THREE.Group>(null);
-  const trunk = useRef<THREE.Group>(null);
-  const eyes = useRef<THREE.Group>(null);
+  const lids = useRef<THREE.Group>(null);
   const mouth = useRef<THREE.Mesh>(null);
+  const rig = useRef<PipRig | null>(null);
+  const trunkAngles = useRef<number[]>(new Array(TRUNK.lengths.length).fill(0));
+  const blink = useRef<BlinkState>(scheduleBlink(1, Math.random));
+  const eyePos = useMemo(() => new THREE.Vector3(), []);
 
   const { skin, pink, white, dark } = useMemo(
     () => ({
@@ -109,20 +129,25 @@ function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean 
     [],
   );
 
-  const pose = useRef({ ...TARGETS.idle });
+  const pose = useRef<Target>({ ...TARGETS.idle });
+  const look = useRef(new THREE.Vector3(...LOOK.user));
   useFrame(({ clock }, delta) => {
     const t = clock.getElapsedTime();
     const r = root.current;
     if (!r) return;
+    if (!rig.current) rig.current = findRig(r);
+    const j = rig.current.joints;
     const target = TARGETS[mood];
     const p = pose.current;
     // Ease toward the pose; about a third of a second to settle.
     const k = 1 - Math.exp(-Math.min(delta, 0.1) * 6);
-    for (const key of Object.keys(p) as (keyof Target)[]) p[key] += (target[key] - p[key]) * k;
+    for (const key of FIELDS) p[key] += (target[key] - p[key]) * k;
+    look.current.lerp(new THREE.Vector3(...LOOK[target.look]), k);
     const motion = reducedMotion ? 0.3 : 1;
     const busy = mood === "work" || mood === "recover";
     const joyful = mood === "celebrate" || mood === "happy";
-    // Breathing and gentle sway underneath every pose.
+
+    // Body: breathing and gentle sway underneath every pose.
     const breathe = Math.sin(t * 2) * 0.01 * motion;
     r.scale.set(1 + breathe, 1 - breathe, 1);
     const hop = joyful && !reducedMotion ? Math.abs(Math.sin(t * 5)) * 0.2 : 0;
@@ -131,19 +156,41 @@ function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean 
     r.rotation.z = p.tiltZ + (busy ? Math.sin(t * 6) * 0.03 * motion : 0);
     r.rotation.x = p.leanX;
     r.rotation.y = p.turnY + Math.sin(t * 0.4) * 0.12 * motion + (joyful && !reducedMotion ? Math.sin(t * 2.5) * 0.25 : 0);
+
+    // Ears move on their own, slightly out of step with each other.
     const flapSpeed = joyful ? 7 : busy ? 5 : mood === "alert" ? 3 : 2.2;
-    const flap = Math.sin(t * flapSpeed) * (mood === "sad" ? 0.05 : 0.2) * motion;
-    earL.current && (earL.current.rotation.y = p.ears + flap);
-    earR.current && (earR.current.rotation.y = -p.ears - flap);
-    if (trunk.current) {
-      const sway = mood === "verify" || mood === "think" ? 0.04 : busy ? 0.3 : 0.12;
-      trunk.current.rotation.x = p.trunk + Math.sin(t * (busy ? 6 : 1.5)) * sway * motion;
-      trunk.current.rotation.z = Math.sin(t * 1.1) * 0.1 * motion;
+    const amp = (mood === "sad" ? 0.05 : 0.2) * motion;
+    if (j.ear_L_01) j.ear_L_01.rotation.y = p.ears + Math.sin(t * flapSpeed) * amp;
+    if (j.ear_R_01) j.ear_R_01.rotation.y = -p.ears - Math.sin(t * flapSpeed * 0.93 + 0.6) * amp;
+
+    // Trunk: reach for the pose's point, with a small living sway on top.
+    const sway = (mood === "verify" || mood === "think" ? 0.01 : busy ? 0.05 : 0.025) * motion;
+    const goal: [number, number] = [p.reachZ + Math.sin(t * (busy ? 6 : 1.3)) * sway, p.reachY + Math.cos(t * 1.1) * sway];
+    trunkAngles.current = reachTrunk(goal, TRUNK, trunkAngles.current, 4);
+    trunkChain(rig.current).forEach((joint, i) => {
+      joint.rotation.x = trunkAngles.current[i] ?? 0;
+      joint.rotation.z = Math.sin(t * 1.1 + i * 0.4) * 0.02 * motion;
+    });
+
+    // Tail swishes gently, more when happy.
+    for (let i = 1; i <= 4; i++) {
+      const tail = j[`tail_0${i}` as JointName];
+      if (tail) tail.rotation.y = Math.sin(t * (joyful ? 6 : 1.6) - i * 0.5) * (joyful ? 0.35 : 0.15) * motion;
     }
-    if (eyes.current) {
-      eyes.current.scale.y = t % 4.2 < 0.12 ? 0.1 : 1;
-      eyes.current.position.y = p.gazeY;
+
+    // Eyes look at the pose's point of interest; lids blink on an irregular rhythm.
+    for (const name of ["eye_L", "eye_R"] as const) {
+      const eye = j[name];
+      if (!eye) continue;
+      eye.parent?.getWorldPosition(eyePos);
+      const g = gazeAngles([eyePos.x, eyePos.y, eyePos.z], [look.current.x, look.current.y, look.current.z]);
+      eye.rotation.y = g.yaw - r.rotation.y;
+      eye.rotation.x = -g.pitch;
     }
+    const b = blinkAt(blink.current, t, Math.random);
+    blink.current = b.state;
+    if (lids.current) lids.current.scale.y = 1 - b.closed * 0.9;
+
     if (mouth.current) {
       const talking = mood === "talk";
       const smile = joyful ? 0.9 : mood === "sad" ? 0.25 : 0.5;
@@ -151,52 +198,93 @@ function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean 
     }
   });
 
+  // Each trunk joint holds a tapered piece and the next joint.
+  const trunk = (i: number): React.ReactNode =>
+    i >= TRUNK.lengths.length ? (
+      <group name="trunk_tip" />
+    ) : (
+      <group name={`trunk_0${i + 1}`}>
+        <mesh material={skin} position={[0, -TRUNK.lengths[i] / 2, 0]} castShadow>
+          <sphereGeometry args={[0.15 - i * 0.012, 32, 32]} />
+        </mesh>
+        <group position={[0, -TRUNK.lengths[i], 0]}>{trunk(i + 1)}</group>
+      </group>
+    );
+
+  const ear = (side: "L" | "R") => {
+    const x = side === "L" ? -1 : 1;
+    return (
+      <group name={`ear_${side}_01`} position={[0.55 * x, 0.05, -0.05]}>
+        <mesh material={skin} position={[0.35 * x, 0, 0]} scale={[0.55, 0.62, 0.08]} castShadow>
+          <sphereGeometry args={[0.8, 48, 48]} />
+        </mesh>
+        <mesh material={pink} position={[0.33 * x, 0, 0.05]} scale={[0.38, 0.45, 0.03]}>
+          <sphereGeometry args={[0.8, 48, 48]} />
+        </mesh>
+      </group>
+    );
+  };
+
   return (
-    <group ref={root}>
-      {/* body and legs */}
+    <group ref={root} name="root">
+      {/* body */}
       <mesh material={skin} position={[0, 0.75, -0.15]} scale={[1, 0.85, 0.95]} castShadow>
         <sphereGeometry args={[0.75, 64, 64]} />
       </mesh>
-      {[[-0.4, 0.25], [0.4, 0.25], [-0.35, -0.45], [0.35, -0.45]].map(([x, z], i) => (
-        <mesh key={i} material={skin} position={[x, 0.22, z]} castShadow>
-          <capsuleGeometry args={[0.18, 0.25, 8, 24]} />
-        </mesh>
+      {(
+        [
+          ["leg_FL_01", -0.4, 0.25],
+          ["leg_FR_01", 0.4, 0.25],
+          ["leg_BL_01", -0.35, -0.45],
+          ["leg_BR_01", 0.35, -0.45],
+        ] as const
+      ).map(([name, x, z]) => (
+        <group key={name} name={name} position={[x, 0.22, z]}>
+          <mesh material={skin} castShadow>
+            <capsuleGeometry args={[0.18, 0.25, 8, 24]} />
+          </mesh>
+        </group>
       ))}
+      {/* tail */}
+      <group name="tail_01" position={[0, 0.8, -0.85]} rotation={[0.9, 0, 0]}>
+        <group name="tail_02" position={[0, -0.08, 0]}>
+          <group name="tail_03" position={[0, -0.08, 0]}>
+            <group name="tail_04" position={[0, -0.08, 0]}>
+              <mesh material={dark} position={[0, -0.03, 0]}>
+                <sphereGeometry args={[0.035, 12, 12]} />
+              </mesh>
+            </group>
+            <mesh material={skin}>
+              <sphereGeometry args={[0.03, 12, 12]} />
+            </mesh>
+          </group>
+          <mesh material={skin}>
+            <sphereGeometry args={[0.035, 12, 12]} />
+          </mesh>
+        </group>
+      </group>
       {/* head */}
-      <group position={[0, 1.65, 0.25]}>
+      <group name="head" position={[0, 1.65, 0.25]}>
         <mesh material={skin} scale={[1, 0.92, 0.9]} castShadow>
           <sphereGeometry args={[0.62, 64, 64]} />
         </mesh>
-        {/* ears */}
-        <group ref={earL} position={[-0.55, 0.05, -0.05]}>
-          <mesh material={skin} position={[-0.35, 0, 0]} scale={[0.55, 0.62, 0.08]} castShadow>
-            <sphereGeometry args={[0.8, 48, 48]} />
-          </mesh>
-          <mesh material={pink} position={[-0.33, 0, 0.05]} scale={[0.38, 0.45, 0.03]}>
-            <sphereGeometry args={[0.8, 48, 48]} />
-          </mesh>
-        </group>
-        <group ref={earR} position={[0.55, 0.05, -0.05]}>
-          <mesh material={skin} position={[0.35, 0, 0]} scale={[0.55, 0.62, 0.08]} castShadow>
-            <sphereGeometry args={[0.8, 48, 48]} />
-          </mesh>
-          <mesh material={pink} position={[0.33, 0, 0.05]} scale={[0.38, 0.45, 0.03]}>
-            <sphereGeometry args={[0.8, 48, 48]} />
-          </mesh>
-        </group>
-        {/* eyes */}
-        <group ref={eyes}>
+        {ear("L")}
+        {ear("R")}
+        {/* eyes: the whites stay, the pupils turn (eye_L / eye_R), lids blink */}
+        <group ref={lids}>
           {[-0.22, 0.22].map((x) => (
             <group key={x} position={[x, 0.12, 0.5]}>
               <mesh material={white} scale={[1, 1.2, 0.6]}>
                 <sphereGeometry args={[0.12, 32, 32]} />
               </mesh>
-              <mesh material={dark} position={[0, -0.01, 0.06]} scale={[1, 1.25, 0.6]}>
-                <sphereGeometry args={[0.075, 32, 32]} />
-              </mesh>
-              <mesh material={white} position={[0.025, 0.04, 0.11]}>
-                <sphereGeometry args={[0.02, 16, 16]} />
-              </mesh>
+              <group name={x < 0 ? "eye_L" : "eye_R"}>
+                <mesh material={dark} position={[0, -0.01, 0.06]} scale={[1, 1.25, 0.6]}>
+                  <sphereGeometry args={[0.075, 32, 32]} />
+                </mesh>
+                <mesh material={white} position={[0.025, 0.04, 0.11]}>
+                  <sphereGeometry args={[0.02, 16, 16]} />
+                </mesh>
+              </group>
             </group>
           ))}
         </group>
@@ -208,17 +296,11 @@ function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean 
           </mesh>
         ))}
         {/* mouth */}
-        <mesh ref={mouth} material={dark} position={[0.2, -0.3, 0.48]} scale={[1.4, 0.5, 0.5]}>
+        <mesh ref={mouth} name="jaw" material={dark} position={[0.2, -0.3, 0.48]} scale={[1.4, 0.5, 0.5]}>
           <sphereGeometry args={[0.06, 24, 24]} />
         </mesh>
-        {/* trunk: tapered segments that curl */}
-        <group ref={trunk} position={[0, -0.12, 0.5]}>
-          {[0, 1, 2, 3, 4].map((i) => (
-            <mesh key={i} material={skin} position={[0, -0.14 * i, 0.06 * i - 0.004 * i * i * 6]} castShadow>
-              <sphereGeometry args={[0.16 - i * 0.018, 32, 32]} />
-            </mesh>
-          ))}
-        </group>
+        {/* trunk: a chain of 8 joints, bent by the reach solver */}
+        <group position={[0, -0.12, 0.5]}>{trunk(0)}</group>
         {/* tusks */}
         {[-0.18, 0.18].map((x) => (
           <mesh key={x} material={white} position={[x, -0.32, 0.42]} rotation={[0.6, 0, x > 0 ? -0.3 : 0.3]}>
