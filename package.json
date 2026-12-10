@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "dev:site": "vite --config vite.site.config.ts",
+    "build:site": "tsc && vite build --config vite.site.config.ts"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.9",
