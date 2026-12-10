@@ -17,6 +17,10 @@ on:
   # and keeps them as downloadable run artifacts. It creates no release.
   pull_request:
     paths: [".github/workflows/release.yml"]
+  # "Run workflow" on the Actions page, from main: builds the version in
+  # tauri.conf.json into a draft release tagged v<version>. The tag is created
+  # only when the draft is published.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -25,8 +29,25 @@ jobs:
   check-version:
     name: Tag matches app version
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+      - name: Releases from "Run workflow" must come from main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this workflow from the main branch."
+          exit 1
+      - name: Release tag
+        id: tag
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "tag=v$(node -p "require('./src-tauri/tauri.conf.json').version")" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Compare tag with tauri.conf.json, package.json and Cargo.toml
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -112,8 +133,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           # Empty on pull requests, so the action only builds.
-          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/v') && format('Tidyelp {0}', github.ref_name) || '' }}
+          tagName: ${{ needs.check-version.outputs.tag }}
+          releaseName: ${{ needs.check-version.outputs.tag && format('Tidyelp {0}', needs.check-version.outputs.tag) || '' }}
           releaseBody: "Draft release. Review the installers before publishing."
           releaseDraft: true
           prerelease: true
