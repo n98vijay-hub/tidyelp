@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { Mood, PipStage } from "../src/pip/Pip";
 import "./site.css";
 
@@ -17,6 +17,47 @@ const LINES = [
   "That SSN scan? Locked in your private vault.",
   "I freed 20 GB. It's all in the Trash if you want it back.",
 ];
+
+function EarlyAccess() {
+  const [email, setEmail] = useState("");
+  const [website, setWebsite] = useState("");
+  const [state, setState] = useState<"idle" | "sending" | "done" | "error">("idle");
+  const [error, setError] = useState("");
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setState("sending");
+    try {
+      const res = await fetch("/api/waitlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, website }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || "Something went wrong. Please try again.");
+      setState("done");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setState("error");
+    }
+  }
+
+  if (state === "done") return <p className="joined">You're on the list! Pip will email you when Tidyelp is ready.</p>;
+  return (
+    <form className="signup" onSubmit={submit}>
+      <label htmlFor="email">Get early access</label>
+      <div>
+        <input id="email" type="email" required placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+        <button type="submit" className="btn primary" disabled={state === "sending"}>
+          {state === "sending" ? "Joining…" : "Join the list"}
+        </button>
+      </div>
+      <input className="trap" tabIndex={-1} autoComplete="off" aria-hidden="true" value={website} onChange={(e) => setWebsite(e.target.value)} name="website" />
+      {state === "error" && <p className="err" role="alert">{error}</p>}
+      <p className="small">We'll only use your email to tell you about Tidyelp.</p>
+    </form>
+  );
+}
 
 export default function Site() {
   const [line, setLine] = useState(0);
@@ -45,7 +86,7 @@ export default function Site() {
           <h1>Meet Pip. Your computer's tidy little helper.</h1>
           <p>Tidyelp is an app for Windows and Mac. Pip sorts your files, frees up space, fixes problems and learns how you like things, so you never have to.</p>
           <div className="ctas">
-            <a className="btn primary" href="#pricing">Get early access</a>
+            <a className="btn primary" href="#join">Get early access</a>
             <a className="btn" href="#features">See what Pip does</a>
           </div>
           <p className="small">Windows and Mac. Coming soon.</p>
@@ -86,6 +127,9 @@ export default function Site() {
             <li>A morning update on your desktop</li>
           </ul>
           <p className="small">Final pricing will be announced at launch.</p>
+        </div>
+        <div id="join">
+          <EarlyAccess />
         </div>
       </section>
 
