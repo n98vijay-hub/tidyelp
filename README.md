@@ -21,7 +21,7 @@ Coming next: a saved history with undo, per-file cleanup choices, cloud-folder a
 
 ## The HD Pip model
 
-The Pip you see now is a stand-in built in code. The plan is a high-definition model made by a 3D artist. Put it at `public/models/pip.glb` with animation clips named `Idle`, `Work`, `Happy` and `Talk`, and the app uses it automatically.
+The Pip you see now is a stand-in built in code. The plan is a high-definition model made by a 3D artist. Put it at `public/models/pip.glb` with animation clips named `Idle`, `Work`, `Happy` and `Talk`, and the app uses it automatically. Export it without Draco or Meshopt compression: the app blocks the decoders those need from the internet.
 
 ## How the code is laid out
 
