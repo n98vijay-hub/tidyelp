@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use tauri::{Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 
@@ -17,6 +18,14 @@ pub const WIDTH: f64 = 200.0;
 pub const HEIGHT: f64 = 250.0;
 const MARGIN: i32 = 24;
 const HIDE_FOR_SECS: i64 = 3600;
+/// Set while a fullscreen app or presentation has Pip tucked away.
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+/// Until this time (ms), moves are Pip stepping aside, not the user's choice.
+static ASIDE_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct PipWindowSettings {
@@ -82,6 +91,62 @@ fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
     if hi < lo { lo } else { v.clamp(lo, hi) }
 }
 
+/// Where Pip steps to when the cursor lingers on it: the other side of the
+/// same monitor, same height.
+pub fn aside(x: i32, w: i32, m: Rect) -> i32 {
+    let centre = x + w / 2;
+    if centre < m.x + m.w / 2 { clamp(m.x + m.w - w - MARGIN, m.x, m.x + m.w - w) } else { clamp(m.x + MARGIN, m.x, m.x + m.w - w) }
+}
+
+/// Windows' own answer to "is a fullscreen app, game or presentation running?"
+/// (SHQueryUserNotificationState): busy, Direct3D fullscreen, presentation mode.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn fullscreen_state(quns: i32) -> bool {
+    matches!(quns, 2..=4)
+}
+
+#[cfg(windows)]
+fn fullscreen_now() -> bool {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHQueryUserNotificationState(state: *mut i32) -> i32;
+    }
+    let mut state = 0i32;
+    // SAFETY: the function writes one i32 through a valid pointer and returns an HRESULT.
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    hr == 0 && fullscreen_state(state)
+}
+
+/// Mac and Linux have no reliable signal yet; "hide for 1 hour" covers them.
+#[cfg(not(windows))]
+fn fullscreen_now() -> bool {
+    false
+}
+
+/// Tucks Pip away while a fullscreen app or presentation runs (Windows), and
+/// brings it back after.
+pub fn start_fullscreen_watch(app: tauri::AppHandle) {
+    if !cfg!(windows) {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let now = fullscreen_now();
+            if now == FULLSCREEN.swap(now, Ordering::Relaxed) {
+                continue;
+            }
+            if now {
+                if let Some(w) = app.get_webview_window(LABEL) {
+                    let _ = w.hide();
+                }
+            } else {
+                let _ = open(&app);
+            }
+        }
+    });
+}
+
 fn path(app: &tauri::AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("pip_window.json"))
 }
@@ -125,7 +190,7 @@ fn monitors(app: &tauri::AppHandle) -> Vec<(String, Rect)> {
 /// Shows the Pip window, making it if needed, unless it's off or hidden for now.
 pub fn open(app: &tauri::AppHandle) -> Result<(), String> {
     let s = app.state::<PipWindowState>().0.lock().map_err(|e| e.to_string())?.clone();
-    if !s.enabled || s.hidden_until > tidyelp_core::db::now() {
+    if !s.enabled || s.hidden_until > tidyelp_core::db::now() || FULLSCREEN.load(Ordering::Relaxed) {
         return Ok(());
     }
     let window = match app.get_webview_window(LABEL) {
@@ -164,6 +229,9 @@ pub fn close(app: &tauri::AppHandle) {
 
 /// Remembers where the user dragged Pip, per monitor.
 pub fn moved(app: &tauri::AppHandle, x: i32, y: i32) {
+    if now_ms() < ASIDE_UNTIL_MS.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(w) = app.get_webview_window(LABEL) else { return };
     let Ok(Some(m)) = w.current_monitor() else { return };
     let name = m.name().cloned().unwrap_or_else(|| "monitor-0".into());
@@ -209,6 +277,20 @@ pub fn set_pip_window(app: tauri::AppHandle, enabled: bool, on_top: bool, quiet:
 #[tauri::command]
 pub fn pip_open_main(app: tauri::AppHandle) {
     crate::show_main(&app);
+}
+
+/// The cursor lingered on Pip: step to the other side of the screen so Pip
+/// never sits on top of what the user is working on. Not saved as the user's spot.
+#[tauri::command]
+pub fn pip_move_aside(app: tauri::AppHandle) -> Result<(), String> {
+    let w = app.get_webview_window(LABEL).ok_or("Pip isn't showing")?;
+    let pos = w.outer_position().map_err(|e| e.to_string())?;
+    let size = w.outer_size().map_err(|e| e.to_string())?;
+    let m = w.current_monitor().map_err(|e| e.to_string())?.ok_or("No monitor")?;
+    let a = m.work_area();
+    let rect = Rect { x: a.position.x, y: a.position.y, w: a.size.width as i32, h: a.size.height as i32 };
+    ASIDE_UNTIL_MS.store(now_ms() + 800, Ordering::Relaxed);
+    w.set_position(PhysicalPosition::new(aside(pos.x, size.width as i32, rect), pos.y)).map_err(|e| e.to_string())
 }
 
 /// Hides the desktop Pip for an hour, then it comes back on its own.
@@ -302,6 +384,21 @@ mod tests {
     }
 
     #[test]
+    fn steps_aside_to_the_other_side_of_its_monitor() {
+        assert_eq!(aside(100, 200, A), 1920 - 200 - 24);
+        assert_eq!(aside(1600, 200, A), 24);
+        assert_eq!(aside(1950, 200, B), 1920 + 1280 - 200 - 24);
+    }
+
+    #[test]
+    fn only_fullscreen_states_hide_pip() {
+        // 2 busy, 3 Direct3D fullscreen, 4 presentation mode
+        assert!((2..=4).all(fullscreen_state));
+        // 1 not present (locked), 5 normal, 6 quiet time, 7 store app
+        assert!(![0, 1, 5, 6, 7].into_iter().any(fullscreen_state));
+    }
+
+    #[test]
     fn settings_default_to_off() {
         let s: PipWindowSettings = serde_json::from_str("{}").unwrap();
         assert!(!s.enabled && !s.on_top && !s.quiet);
@@ -319,6 +416,7 @@ mod tests {
             "allow-get-pip-window",
             "allow-pip-open-main",
             "allow-pip-hide-for-hour",
+            "allow-pip-move-aside",
         ];
         for p in cap["permissions"].as_array().unwrap() {
             let p = p.as_str().expect("plain permission names only, no scopes");

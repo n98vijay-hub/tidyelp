@@ -374,6 +374,10 @@ export async function pipHideForHour(): Promise<void> {
   if (inTauri) await invoke("pip_hide_for_hour");
 }
 
+export async function pipMoveAside(): Promise<void> {
+  if (inTauri) await invoke("pip_move_aside");
+}
+
 export async function showPipNow(): Promise<void> {
   if (inTauri) await invoke("show_pip_now");
 }

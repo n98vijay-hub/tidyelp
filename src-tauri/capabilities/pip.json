@@ -11,6 +11,7 @@
     "core:window:allow-start-dragging",
     "allow-get-pip-window",
     "allow-pip-open-main",
-    "allow-pip-hide-for-hour"
+    "allow-pip-hide-for-hour",
+    "allow-pip-move-aside"
   ]
 }

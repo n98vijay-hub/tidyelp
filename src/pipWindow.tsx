@@ -4,7 +4,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { getPipWindow, onPipWindowChanged, pipHideForHour, pipOpenMain, PipWindow } from "./api";
+import { getPipWindow, onPipWindowChanged, pipHideForHour, pipMoveAside, pipOpenMain, PipWindow } from "./api";
 import { PipStage } from "./pip/Pip";
 import { calmer, direct, initialDirector, loadPipSettings, tick } from "./pip/director";
 import { onTaskMessage } from "./pip/taskEvents";
@@ -13,6 +13,8 @@ import "./pipWindow.css";
 
 const BUBBLE_MS = 6000;
 const DRAG_PX = 4;
+/** If the cursor rests on Pip this long without clicking, Pip steps aside. */
+const LINGER_MS = 2000;
 
 export default function PipWindowApp() {
   const [director, setDirector] = useState(initialDirector);
@@ -50,9 +52,20 @@ export default function PipWindowApp() {
     return () => window.clearTimeout(t);
   }, [director.until]);
 
+  // A cursor resting on Pip (not clicking, not on the hide button) means Pip
+  // is in the way: it steps to the other side of the screen.
+  const linger = useRef<number | undefined>(undefined);
+  const stopLinger = () => window.clearTimeout(linger.current);
+  const startLinger = () => {
+    stopLinger();
+    linger.current = window.setTimeout(() => pipMoveAside().catch(() => {}), LINGER_MS);
+  };
+  useEffect(() => stopLinger, []);
+
   // Press and move to drag Pip; press and release to open Tidyelp.
   const down = useRef<{ x: number; y: number } | null>(null);
   const onPointerDown = (e: React.PointerEvent) => {
+    stopLinger();
     if (e.button === 0) down.current = { x: e.screenX, y: e.screenY };
   };
   const onPointerMove = (e: React.PointerEvent) => {
@@ -70,7 +83,15 @@ export default function PipWindowApp() {
   // Quiet mode: Pip only breathes.
   const pose = opts?.quiet ? "idle" : calmer(director.pose, settings);
   return (
-    <main className="pipwin" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} title="Click to open Tidyelp, drag to move">
+    <main
+      className="pipwin"
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerEnter={startLinger}
+      onPointerLeave={stopLinger}
+      title="Click to open Tidyelp, drag to move"
+    >
       {bubble && (
         <p className="pipwin-bubble" aria-live="polite">
           {bubble}
@@ -83,6 +104,8 @@ export default function PipWindowApp() {
         className="pipwin-hide"
         aria-label="Hide Pip for 1 hour"
         title="Hide Pip for 1 hour"
+        onPointerEnter={stopLinger}
+        onPointerLeave={startLinger}
         onPointerDown={(e) => e.stopPropagation()}
         onPointerUp={(e) => e.stopPropagation()}
         onClick={() => pipHideForHour()}

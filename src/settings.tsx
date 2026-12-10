@@ -88,3 +88,33 @@ export function DesktopPipPanel(props: { value: PipWindow; onChange: (p: PipWind
     </div>
   );
 }
+
+const OFFER_KEY = "tidyelp.pip.desktopOffer.v1";
+
+/** Asked once: would the user like Pip on the desktop? Nothing changes unless they say yes. */
+export function shouldOfferDesktopPip(p: PipWindow | null, store: Pick<Storage, "getItem"> = localStorage): boolean {
+  return !!p && !p.enabled && store.getItem(OFFER_KEY) === null;
+}
+
+export function DesktopPipOffer(props: { onAnswer: (yes: boolean) => void }) {
+  const answer = (yes: boolean) => {
+    localStorage.setItem(OFFER_KEY, yes ? "yes" : "no");
+    props.onAnswer(yes);
+  };
+  return (
+    <div className="card">
+      <h2>Pip on your desktop?</h2>
+      <p className="hint">
+        A small Pip can sit on your desktop and show what Tidyelp is doing. It can't change files, steps aside if it's in your way, and you can hide it any time.
+      </p>
+      <div className="row">
+        <button type="button" className="primary" onClick={() => answer(true)}>
+          Yes, show Pip
+        </button>
+        <button type="button" className="link" onClick={() => answer(false)}>
+          No thanks
+        </button>
+      </div>
+    </div>
+  );
+}
