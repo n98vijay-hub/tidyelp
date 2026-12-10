@@ -43,6 +43,21 @@ pub fn due(settings: &Settings, today: &str, now_minutes: u32) -> bool {
     settings.enabled && now_minutes >= at && settings.last_sent.as_deref() != Some(today)
 }
 
+/// Minutes to wait after a failed attempt before trying again.
+pub const RETRY_AFTER_MINUTES: u32 = 30;
+
+/// The last failed attempt: the local date and minutes after midnight.
+pub type Failure = (String, u32);
+
+/// True if enough time has passed since a failed attempt today. A failure on
+/// an earlier day doesn't block today's update.
+pub fn may_retry(last_failure: Option<&Failure>, today: &str, now_minutes: u32) -> bool {
+    match last_failure {
+        Some((day, at)) if day == today => now_minutes >= at + RETRY_AFTER_MINUTES,
+        _ => true,
+    }
+}
+
 pub fn compose(name: Option<&str>, status: &Status, problems: &[Problem], files_waiting: usize) -> Digest {
     let hello = match name {
         Some(n) if !n.is_empty() => format!("Good morning, {n}!"),
@@ -103,6 +118,16 @@ mod tests {
         assert!(due(&s, "2026-12-11", 481));
         s.enabled = false;
         assert!(!due(&s, "2026-12-11", 481));
+    }
+
+    #[test]
+    fn waits_after_a_failure() {
+        let fail: Failure = ("2026-12-10".into(), 480);
+        assert!(may_retry(None, "2026-12-10", 481));
+        assert!(!may_retry(Some(&fail), "2026-12-10", 481));
+        assert!(!may_retry(Some(&fail), "2026-12-10", 509));
+        assert!(may_retry(Some(&fail), "2026-12-10", 510));
+        assert!(may_retry(Some(&fail), "2026-12-11", 481));
     }
 
     #[test]

@@ -195,31 +195,39 @@ fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
     Ok(d)
 }
 
-/// Checks once a minute whether the morning update is due.
+/// Checks once a minute whether the morning update is due. After a failure
+/// (no notification permission, a scan error) it waits before trying again,
+/// instead of rebuilding the update every minute.
 fn start_digest_timer(app: tauri::AppHandle) {
-    std::thread::spawn(move || loop {
-        let now = chrono::Local::now();
-        let today = now.format("%Y-%m-%d").to_string();
-        let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
-            + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
-        let due = app
-            .state::<DigestSettings>()
-            .0
-            .lock()
-            .map(|s| digest::due(&s, &today, minutes).then(|| s.name.clone()))
-            .ok()
-            .flatten();
-        if let Some(name) = due {
-            if let Ok(d) = build_digest(name.as_deref()) {
-                if notify(&app, &d).is_ok() {
-                    if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
-                        s.last_sent = Some(today);
-                        let _ = save_settings(&app, &s);
+    std::thread::spawn(move || {
+        let mut last_failure: Option<digest::Failure> = None;
+        loop {
+            let now = chrono::Local::now();
+            let today = now.format("%Y-%m-%d").to_string();
+            let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
+                + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
+            let due = app
+                .state::<DigestSettings>()
+                .0
+                .lock()
+                .map(|s| digest::due(&s, &today, minutes).then(|| s.name.clone()))
+                .ok()
+                .flatten()
+                .filter(|_| digest::may_retry(last_failure.as_ref(), &today, minutes));
+            if let Some(name) = due {
+                match build_digest(name.as_deref()).and_then(|d| notify(&app, &d)) {
+                    Ok(()) => {
+                        last_failure = None;
+                        if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
+                            s.last_sent = Some(today);
+                            let _ = save_settings(&app, &s);
+                        }
                     }
+                    Err(_) => last_failure = Some((today, minutes)),
                 }
             }
+            std::thread::sleep(Duration::from_secs(60));
         }
-        std::thread::sleep(Duration::from_secs(60));
     });
 }
 
