@@ -1,12 +1,17 @@
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-use tauri::Manager;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 use tidyelp_core::actions::{self, FilingRoots};
-use tidyelp_core::db::{Db, Entry, Fact};
-use tidyelp_core::{antivirus, brain, cloud, digest, organizer, problems, storage, system};
+use tidyelp_core::db::{Db, DiskDay, Entry, Fact};
+use tidyelp_core::rules::{self, Match, Rule};
+use tidyelp_core::{antivirus, brain, cloud, digest, organizer, problems, storage, system, watch};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -65,14 +70,84 @@ fn system_status() -> Result<system::Status, String> {
 /// Looks at Downloads and returns a suggestion per file, each with an ID. Moves nothing.
 #[tauri::command(async)]
 fn scan_downloads(state: tauri::State<Store>) -> Result<Vec<actions::OrganizeItem>, String> {
-    let found = organizer::scan(&downloads_dir()?).map_err(|e| e.to_string())?;
+    let rules = db(&state)?.rules().map_err(|e| e.to_string())?;
+    // Reading documents can take a moment, so the database isn't locked meanwhile.
+    let found = organizer::scan(&downloads_dir()?, &rules).map_err(|e| e.to_string())?;
     actions::register_organize(&*db(&state)?, &found, &filing_roots()?)
 }
 
-/// Files one item the user approved, by the ID the scan gave it.
+/// Files one item the user approved, by the ID the scan gave it. `folder`
+/// is a folder inside Documents the user picked instead of Pip's suggestion.
 #[tauri::command(async)]
-fn file_item(id: i64, state: tauri::State<Store>) -> Result<actions::Done, String> {
-    actions::file_item(&*db(&state)?, id, &downloads_dir()?, &filing_roots()?)
+fn file_item(id: i64, folder: Option<String>, state: tauri::State<Store>) -> Result<actions::Done, String> {
+    actions::file_item(&*db(&state)?, id, folder.as_deref(), &downloads_dir()?, &filing_roots()?)
+}
+
+/// Checks one download with the computer's antivirus, by scan ID.
+#[tauri::command(async)]
+fn scan_download(id: i64, state: tauri::State<Store>) -> Result<antivirus::ScanResult, String> {
+    let path = actions::organize_path(&*db(&state)?, id)?;
+    if path.parent() != Some(downloads_dir()?.as_path()) {
+        return Err("Pip only checks files in your Downloads folder".into());
+    }
+    Ok(antivirus::scan(&[path]))
+}
+
+// ---- Filing rules ----
+
+fn parse_rule(kind: &str, value: &str, folder: &str) -> Result<(Match, String, String), String> {
+    let kind = Match::parse(kind).ok_or("Unknown kind of rule")?;
+    let value = rules::clean_value(kind, value).ok_or(match kind {
+        Match::Extension => "Use a file type like pdf or stl",
+        Match::NameContains => "Use 2 to 40 letters from the file name",
+    })?;
+    let folder = rules::clean_folder(folder).ok_or("Use a folder inside Documents, like Hobbies/3D prints")?;
+    Ok((kind, value, folder))
+}
+
+#[tauri::command(async)]
+fn list_rules(state: tauri::State<Store>) -> Result<Vec<Rule>, String> {
+    db(&state)?.rules().map_err(|e| e.to_string())
+}
+
+/// Adds a rule, or changes the folder of an existing rule for the same thing.
+#[tauri::command(async)]
+fn save_rule(kind: String, value: String, folder: String, state: tauri::State<Store>) -> Result<Vec<Rule>, String> {
+    let (kind, value, folder) = parse_rule(&kind, &value, &folder)?;
+    let store = db(&state)?;
+    store.save_rule(kind, &value, &folder).map_err(|e| e.to_string())?;
+    store.rules().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn delete_rule(id: i64, state: tauri::State<Store>) -> Result<Vec<Rule>, String> {
+    let store = db(&state)?;
+    store.delete_rule(id).map_err(|e| e.to_string())?;
+    store.rules().map_err(|e| e.to_string())
+}
+
+/// The user said no to a rule Pip offered; Pip won't offer it again.
+#[tauri::command(async)]
+fn decline_rule(kind: String, value: String, folder: String, state: tauri::State<Store>) -> Result<(), String> {
+    let (kind, value, folder) = parse_rule(&kind, &value, &folder)?;
+    db(&state)?.decline_rule(kind, &value, &folder).map_err(|e| e.to_string())
+}
+
+// ---- Storage history ----
+
+#[tauri::command(async)]
+fn disk_history(state: tauri::State<Store>) -> Result<Vec<DiskDay>, String> {
+    db(&state)?.disk_history(90).map_err(|e| e.to_string())
+}
+
+/// Saves today's free space per disk. Called at start and by the daily timer.
+fn record_disks(app: &tauri::AppHandle) {
+    let Ok(status) = system::status() else { return };
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let disks: Vec<(String, f64, f64)> = status.disks.iter().map(|d| (d.mount.clone(), d.total_gb, d.free_gb)).collect();
+    if let Ok(store) = app.state::<Store>().0.lock() {
+        let _ = store.record_disks(&today, &disks);
+    }
 }
 
 // ---- History and undo ----
@@ -309,7 +384,7 @@ fn build_digest(name: Option<&str>) -> Result<digest::Digest, String> {
     let status = system::status()?;
     let (_, temp_bytes) = problems::old_temp_files(&std::env::temp_dir(), 7 * DAY);
     let found = problems::find(&status, temp_bytes);
-    let waiting = downloads_dir().ok().and_then(|d| organizer::scan(&d).ok()).map_or(0, |v| v.len());
+    let waiting = downloads_dir().ok().and_then(|d| watch::list(&d).ok()).map_or(0, |v| v.len());
     Ok(digest::compose(name, &status, &found, waiting))
 }
 
@@ -339,6 +414,41 @@ fn set_digest_settings(
     Ok(s.clone())
 }
 
+/// Watcher and quiet-hours settings.
+#[tauri::command]
+fn set_background_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<DigestSettings>,
+    watch_downloads: bool,
+    quiet_enabled: bool,
+    quiet_start: String,
+    quiet_end: String,
+) -> Result<digest::Settings, String> {
+    if digest::parse_time(&quiet_start).is_none() || digest::parse_time(&quiet_end).is_none() {
+        return Err("Use times like 22:00".into());
+    }
+    let mut s = state.0.lock().map_err(|e| e.to_string())?;
+    s.watch_downloads = watch_downloads;
+    s.quiet_enabled = quiet_enabled;
+    s.quiet_start = quiet_start;
+    s.quiet_end = quiet_end;
+    save_settings(&app, &s)?;
+    Ok(s.clone())
+}
+
+/// Whether Tidyelp starts when the user logs in, as the system reports it.
+#[tauri::command]
+fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    let l = app.autolaunch();
+    if enabled { l.enable() } else { l.disable() }.map_err(|e| e.to_string())?;
+    l.is_enabled().map_err(|e| e.to_string())
+}
+
 /// Sends the morning update right now, so the user can see what it looks like.
 #[tauri::command(async)]
 fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
@@ -353,9 +463,14 @@ fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
 fn start_digest_timer(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut last_failure: Option<digest::Failure> = None;
+        let mut disks_recorded = String::new();
         loop {
             let now = chrono::Local::now();
             let today = now.format("%Y-%m-%d").to_string();
+            if disks_recorded != today {
+                record_disks(&app);
+                disks_recorded = today.clone();
+            }
             let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
                 + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
             let due = app
@@ -382,11 +497,159 @@ fn start_digest_timer(app: tauri::AppHandle) {
     });
 }
 
+// ---- Watching Downloads ----
+
+/// Unix time until which new-download alerts are paused from the tray.
+static PAUSED_UNTIL: AtomicI64 = AtomicI64::new(0);
+/// Set once the tray icon exists, so closing the window hides it instead of quitting.
+static HAS_TRAY: AtomicBool = AtomicBool::new(false);
+const WATCH_EVERY: Duration = Duration::from_secs(10);
+
+fn minutes_now() -> u32 {
+    let now = chrono::Local::now();
+    now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60 + now.format("%M").to_string().parse::<u32>().unwrap_or(0)
+}
+
+/// What the alert says about new downloads. Risk signals are named as such,
+/// never as viruses.
+fn download_alert(ready: &[PathBuf], rules: &[Rule]) -> (String, String) {
+    let first = &ready[0];
+    let name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let signals = tidyelp_core::guardian::signals(first);
+    if let Some(sig) = signals.first() {
+        return (
+            format!("Check before opening: {name}"),
+            format!("{}. This is a warning sign, not a confirmed virus. Open Tidyelp to check it.", sig.text),
+        );
+    }
+    if ready.len() > 1 {
+        return (format!("{} new downloads", ready.len()), "Open Tidyelp to see where Pip would file them.".into());
+    }
+    let s = organizer::classify(first, rules);
+    (format!("New download: {name}"), format!("Pip suggests {}. Nothing moves until you say so.", s.destination))
+}
+
+/// Checks Downloads every few seconds. Tells the interface and, outside quiet
+/// hours, shows a notification. It never moves anything.
+fn start_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut tracker = watch::Tracker::default();
+        loop {
+            let (watching, quiet) = app
+                .state::<DigestSettings>()
+                .0
+                .lock()
+                .map(|s| (s.watch_downloads, digest::quiet_now(&s, minutes_now())))
+                .unwrap_or((false, true));
+            if watching {
+                if let Some(listing) = downloads_dir().ok().and_then(|d| watch::list(&d).ok()) {
+                    let ready = tracker.observe(listing);
+                    if !ready.is_empty() {
+                        let _ = app.emit("downloads-changed", ready.len());
+                        let paused = PAUSED_UNTIL.load(Ordering::Relaxed) > tidyelp_core::db::now();
+                        if !quiet && !paused {
+                            let rules = app.state::<Store>().0.lock().ok().and_then(|d| d.rules().ok()).unwrap_or_default();
+                            let (title, body) = download_alert(&ready, &rules);
+                            let _ = app.notification().builder().title(title).body(body).show();
+                        }
+                    }
+                }
+            } else {
+                // Start fresh when watching is turned back on, so old files aren't announced.
+                tracker = watch::Tracker::default();
+            }
+            std::thread::sleep(WATCH_EVERY);
+        }
+    });
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Linux tray icons need the appindicator library, and the tray code panics
+/// without it. Many desktops have it; when one doesn't, Tidyelp runs without a tray.
+#[cfg(target_os = "linux")]
+fn tray_supported() -> bool {
+    ["libayatana-appindicator3.so.1", "libappindicator3.so.1"]
+        .iter()
+        // SAFETY: these are the system libraries the tray code itself loads next.
+        .any(|name| unsafe { libloading::Library::new(*name) }.is_ok())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tray_supported() -> bool {
+    true
+}
+
+/// Tray icon: open the window, pause new-download alerts for an hour, or quit.
+fn build_tray(app: &tauri::App) -> Result<(), String> {
+    if !tray_supported() {
+        return Err("the libayatana-appindicator3 library isn't installed".into());
+    }
+    make_tray(app).map_err(|e| e.to_string())?;
+    HAS_TRAY.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn make_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Tidyelp", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", "Pause download alerts for 1 hour", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Tidyelp", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &pause, &quit])?;
+    let pause_item = pause.clone();
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("Tidyelp")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "pause" => {
+                let now = tidyelp_core::db::now();
+                if PAUSED_UNTIL.load(Ordering::Relaxed) > now {
+                    PAUSED_UNTIL.store(0, Ordering::Relaxed);
+                    let _ = pause_item.set_text("Pause download alerts for 1 hour");
+                } else {
+                    PAUSED_UNTIL.store(now + 3600, Ordering::Relaxed);
+                    let _ = pause_item.set_text("Resume download alerts");
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // A second launch (say, from the Start menu while Pip runs in the tray) opens the window.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
+        .on_window_event(|window, event| {
+            // With a tray icon, closing the window keeps Pip running in the tray.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && HAS_TRAY.load(Ordering::Relaxed)
+            {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let path = db_path(&handle).ok_or("No app data folder")?;
@@ -405,13 +668,32 @@ pub fn run() {
             }
             app.manage(Store(Mutex::new(store)));
             app.manage(DigestSettings(Mutex::new(settings)));
-            start_digest_timer(handle);
+            // Some Linux desktops have no tray; then closing the window quits as before.
+            if let Err(e) = build_tray(app) {
+                eprintln!("No tray icon: {e}");
+            }
+            // Started at login: stay in the tray. Otherwise show the window.
+            let at_login = std::env::args().any(|a| a == "--hidden");
+            if !(at_login && HAS_TRAY.load(Ordering::Relaxed)) {
+                show_main(&handle);
+            }
+            start_digest_timer(handle.clone());
+            start_watcher(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             system_status,
             scan_downloads,
             file_item,
+            scan_download,
+            list_rules,
+            save_rule,
+            delete_rule,
+            decline_rule,
+            disk_history,
+            set_background_settings,
+            get_autostart,
+            set_autostart,
             history,
             undo_entry,
             undo_last,
