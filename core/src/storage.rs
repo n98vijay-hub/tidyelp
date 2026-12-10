@@ -114,7 +114,7 @@ pub fn analyze(folders: &[PathBuf], downloads: Option<&Path>, installer_age: Dur
             report.large_files.push(FileItem { path: path.clone(), size: meta.len() });
         }
     }
-    report.large_files.sort_by(|a, b| b.size.cmp(&a.size));
+    report.large_files.sort_by_key(|f| std::cmp::Reverse(f.size));
     report.large_files.truncate(20);
     report
 }
@@ -187,7 +187,7 @@ mod tests {
         let inside = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let p = write(outside.path(), "x.txt", b"x");
-        let err = move_to_trash(&[p.clone()], &[inside.path().to_path_buf()]).unwrap_err();
+        let err = move_to_trash(std::slice::from_ref(&p), &[inside.path().to_path_buf()]).unwrap_err();
         assert!(err.contains("outside"));
         assert!(p.exists());
     }

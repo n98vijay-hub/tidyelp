@@ -67,7 +67,7 @@ pub fn status() -> Result<Status, String> {
         .values()
         .map(|p| AppUsage { name: p.name().to_string_lossy().into_owned(), memory_mb: p.memory() / (1024 * 1024) })
         .collect();
-    apps.sort_by(|a, b| b.memory_mb.cmp(&a.memory_mb));
+    apps.sort_by_key(|a| std::cmp::Reverse(a.memory_mb));
     apps.truncate(5);
 
     let min_free_pct = disks

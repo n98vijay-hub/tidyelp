@@ -90,7 +90,7 @@ fn apply_fix(fix: problems::Fix) -> Result<u64, String> {
             let temp = std::env::temp_dir();
             let (files, _) = problems::old_temp_files(&temp, 7 * DAY);
             // Some temp files are in use; trash what can be moved and skip the rest.
-            Ok(files.iter().filter_map(|f| storage::move_to_trash(std::slice::from_ref(f), &[temp.clone()]).ok()).sum())
+            Ok(files.iter().filter_map(|f| storage::move_to_trash(std::slice::from_ref(f), std::slice::from_ref(&temp)).ok()).sum())
         }
         problems::Fix::FreeSpace => Err("Open Free up space to choose what to remove".into()),
     }
