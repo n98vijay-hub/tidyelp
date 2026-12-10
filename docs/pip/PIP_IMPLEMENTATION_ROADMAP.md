@@ -2,7 +2,7 @@
 
 Companion to `PIP_ARCHITECTURE.md` and `PIP_FEATURE_GAP_ANALYSIS.md`. Each milestone is one or more small PRs. Each PR must pass the existing gates before merge: `cargo test`, `cargo clippy -D warnings`, `npm test`, `npm run build`, desktop build on Windows/Mac/Linux CI, plus a desktop-harness check for anything visible.
 
-**Nothing in this plan starts until vijay reviews it.**
+Plan reviewed and approved by vijay on 10 December 2026.
 
 ## Where I push back on the brief
 
@@ -95,9 +95,9 @@ Done first because every visible feature depends on it.
 | Push-to-talk voice | Typing is slow for quick asks | Local-first speech, never always-on | Yes, with size cost | M7 | Mic-gating tests | 2.0 |
 | Walking around the desktop | — | — | Possible but harmful | — | — | Not planned |
 
-## Decisions needed from vijay
+## Decisions (approved by vijay, 10 December 2026)
 
-1. Approve this order (Rust events first, visuals after).
-2. Commission a 3D artist for the original Pip model now, so it is ready by M4/M5? (I can write the brief.)
-3. Confirm the floating Pip window is **off by default** and offered during onboarding.
-4. Confirm voice and Memory Garden move to release 2.
+1. Order approved: Rust task events and verification first, visuals after.
+2. Commission a 3D artist now for the original Pip model. Brief: `PIP_ARTIST_BRIEF.md`.
+3. The floating Pip window is **off by default** and offered during onboarding.
+4. Voice and the Memory Garden are release 2.
