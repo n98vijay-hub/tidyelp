@@ -10,8 +10,11 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { ContactShadows, Environment, Lightformer, useAnimations, useGLTF } from "@react-three/drei";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import type { Pose } from "./director";
 
-export type Mood = "idle" | "work" | "happy" | "talk";
+/** Pip's poses from the behaviour director, plus "talk" while chatting.
+ *  "happy" is the older name for "celebrate". */
+export type Mood = Pose | "talk" | "happy";
 export type Quality = "hd" | "low";
 
 const SKIN = "#9aa9c6";
@@ -27,6 +30,22 @@ function useHasModel() {
   return has;
 }
 
+/** Clip names from the artist brief first, then the older names. */
+const CLIPS: Record<Mood, string[]> = {
+  idle: ["Idle_Breathe", "Idle"],
+  observe: ["Alert", "Idle_Breathe", "Idle"],
+  think: ["Think", "Idle_Breathe", "Idle"],
+  wait_ask: ["Wait_Ask", "Idle_Breathe", "Idle"],
+  work: ["Work_Focus", "Work"],
+  verify: ["Work_Focus", "Work"],
+  celebrate: ["Celebrate", "Happy"],
+  happy: ["Celebrate", "Happy"],
+  sad: ["Sad_Small", "Idle_Breathe", "Idle"],
+  alert: ["Alert", "Idle_Breathe", "Idle"],
+  recover: ["Carry", "Work_Focus", "Work"],
+  talk: ["Talk", "Idle_Breathe", "Idle"],
+};
+
 function ArtistPip({ mood }: { mood: Mood }) {
   const group = useRef<THREE.Group>(null);
   // Draco and Meshopt decoders are off: they download code from a CDN, which the
@@ -34,8 +53,8 @@ function ArtistPip({ mood }: { mood: Mood }) {
   const { scene, animations } = useGLTF(MODEL_URL, false, false);
   const { actions } = useAnimations(animations, group);
   useEffect(() => {
-    const clip = { idle: "Idle", work: "Work", happy: "Happy", talk: "Talk" }[mood];
-    const action = actions[clip] ?? actions["Idle"];
+    const name = CLIPS[mood].find((c) => actions[c]);
+    const action = name ? actions[name] : null;
     action?.reset().fadeIn(0.3).play();
     return () => {
       action?.fadeOut(0.3);
@@ -45,7 +64,34 @@ function ArtistPip({ mood }: { mood: Mood }) {
 }
 
 /** Stand-in Pip made from simple shapes, animated in code. */
-function ShapePip({ mood }: { mood: Mood }) {
+/** Where each part of the stand-in heads for a pose. Pip blends toward these
+ *  every frame, so poses flow into each other instead of snapping. */
+type Target = {
+  tiltZ: number; // head-and-body tilt (thinking)
+  leanX: number; // lean forward (+) or droop
+  turnY: number; // turn toward something
+  lift: number; // height above the ground
+  ears: number; // ear spread: 0.35 normal, higher = out, lower = droop
+  trunk: number; // trunk angle: 0 down, negative = raised
+  gazeY: number; // eyes up (+) or down
+};
+
+const TARGETS: Record<Mood, Target> = {
+  idle: { tiltZ: 0, leanX: 0, turnY: 0, lift: 0, ears: 0.35, trunk: 0, gazeY: 0 },
+  talk: { tiltZ: 0, leanX: 0.03, turnY: 0, lift: 0, ears: 0.4, trunk: -0.15, gazeY: 0 },
+  observe: { tiltZ: 0.03, leanX: 0.04, turnY: 0.35, lift: 0, ears: 0.15, trunk: -0.2, gazeY: 0 },
+  think: { tiltZ: 0.14, leanX: 0, turnY: -0.1, lift: 0, ears: 0.3, trunk: -1.25, gazeY: 0.035 },
+  wait_ask: { tiltZ: 0.05, leanX: 0.07, turnY: 0, lift: 0, ears: 0.45, trunk: -0.55, gazeY: 0 },
+  work: { tiltZ: 0, leanX: 0.08, turnY: 0, lift: 0, ears: 0.35, trunk: -0.9, gazeY: -0.02 },
+  verify: { tiltZ: 0, leanX: 0.05, turnY: 0.08, lift: 0, ears: 0.3, trunk: -1.05, gazeY: -0.01 },
+  celebrate: { tiltZ: 0, leanX: -0.04, turnY: 0, lift: 0, ears: 0.6, trunk: -1.4, gazeY: 0.02 },
+  happy: { tiltZ: 0, leanX: -0.04, turnY: 0, lift: 0, ears: 0.6, trunk: -1.4, gazeY: 0.02 },
+  sad: { tiltZ: -0.05, leanX: 0.1, turnY: 0, lift: -0.03, ears: 0.05, trunk: 0.25, gazeY: -0.03 },
+  alert: { tiltZ: 0, leanX: -0.05, turnY: 0.3, lift: 0.04, ears: 0.9, trunk: -0.3, gazeY: 0.01 },
+  recover: { tiltZ: 0, leanX: 0.06, turnY: -0.25, lift: 0, ears: 0.35, trunk: -0.95, gazeY: -0.02 },
+};
+
+function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean }) {
   const root = useRef<THREE.Group>(null);
   const earL = useRef<THREE.Group>(null);
   const earR = useRef<THREE.Group>(null);
@@ -63,33 +109,45 @@ function ShapePip({ mood }: { mood: Mood }) {
     [],
   );
 
-  useFrame(({ clock }) => {
+  const pose = useRef({ ...TARGETS.idle });
+  useFrame(({ clock }, delta) => {
     const t = clock.getElapsedTime();
     const r = root.current;
     if (!r) return;
-    if (mood === "work") {
-      r.position.y = Math.abs(Math.sin(t * 7)) * 0.12;
-      r.rotation.z = Math.sin(t * 7) * 0.05;
-    } else if (mood === "happy") {
-      r.position.y = Math.abs(Math.sin(t * 5)) * 0.35;
-      r.rotation.y = Math.sin(t * 2.5) * 0.3;
-    } else {
-      r.position.y = 0;
-      r.rotation.z = 0;
-      r.rotation.y = THREE.MathUtils.lerp(r.rotation.y, Math.sin(t * 0.4) * 0.15, 0.05);
-      r.scale.set(1 + Math.sin(t * 2) * 0.01, 1 - Math.sin(t * 2) * 0.01, 1);
-    }
-    const flap = Math.sin(t * (mood === "work" ? 8 : 2.4)) * 0.25;
-    earL.current && (earL.current.rotation.y = 0.35 + flap);
-    earR.current && (earR.current.rotation.y = -0.35 - flap);
+    const target = TARGETS[mood];
+    const p = pose.current;
+    // Ease toward the pose; about a third of a second to settle.
+    const k = 1 - Math.exp(-Math.min(delta, 0.1) * 6);
+    for (const key of Object.keys(p) as (keyof Target)[]) p[key] += (target[key] - p[key]) * k;
+    const motion = reducedMotion ? 0.3 : 1;
+    const busy = mood === "work" || mood === "recover";
+    const joyful = mood === "celebrate" || mood === "happy";
+    // Breathing and gentle sway underneath every pose.
+    const breathe = Math.sin(t * 2) * 0.01 * motion;
+    r.scale.set(1 + breathe, 1 - breathe, 1);
+    const hop = joyful && !reducedMotion ? Math.abs(Math.sin(t * 5)) * 0.2 : 0;
+    const bob = busy ? Math.abs(Math.sin(t * 6)) * 0.05 * motion : 0;
+    r.position.y = p.lift + hop + bob;
+    r.rotation.z = p.tiltZ + (busy ? Math.sin(t * 6) * 0.03 * motion : 0);
+    r.rotation.x = p.leanX;
+    r.rotation.y = p.turnY + Math.sin(t * 0.4) * 0.12 * motion + (joyful && !reducedMotion ? Math.sin(t * 2.5) * 0.25 : 0);
+    const flapSpeed = joyful ? 7 : busy ? 5 : mood === "alert" ? 3 : 2.2;
+    const flap = Math.sin(t * flapSpeed) * (mood === "sad" ? 0.05 : 0.2) * motion;
+    earL.current && (earL.current.rotation.y = p.ears + flap);
+    earR.current && (earR.current.rotation.y = -p.ears - flap);
     if (trunk.current) {
-      trunk.current.rotation.x = mood === "work" ? -0.9 + Math.sin(t * 7) * 0.4 : Math.sin(t * 1.5) * 0.15;
-      trunk.current.rotation.z = Math.sin(t * 1.1) * 0.12;
+      const sway = mood === "verify" || mood === "think" ? 0.04 : busy ? 0.3 : 0.12;
+      trunk.current.rotation.x = p.trunk + Math.sin(t * (busy ? 6 : 1.5)) * sway * motion;
+      trunk.current.rotation.z = Math.sin(t * 1.1) * 0.1 * motion;
     }
-    if (eyes.current) eyes.current.scale.y = t % 4.2 < 0.12 ? 0.1 : 1;
+    if (eyes.current) {
+      eyes.current.scale.y = t % 4.2 < 0.12 ? 0.1 : 1;
+      eyes.current.position.y = p.gazeY;
+    }
     if (mouth.current) {
-      const talking = mood !== "idle";
-      mouth.current.scale.y = talking ? 0.4 + Math.abs(Math.sin(t * 14)) * 0.8 : 0.5;
+      const talking = mood === "talk";
+      const smile = joyful ? 0.9 : mood === "sad" ? 0.25 : 0.5;
+      mouth.current.scale.y = talking ? 0.4 + Math.abs(Math.sin(t * 14)) * 0.8 : smile;
     }
   });
 
@@ -187,7 +245,7 @@ function RestTicker() {
   return null;
 }
 
-export function PipStage({ mood, quality }: { mood: Mood; quality: Quality }) {
+export function PipStage({ mood, quality, reducedMotion = false }: { mood: Mood; quality: Quality; reducedMotion?: boolean }) {
   const hasModel = useHasModel();
   const [visible, setVisible] = useState(!document.hidden);
   const [resting, setResting] = useState(false);
@@ -223,7 +281,7 @@ export function PipStage({ mood, quality }: { mood: Mood; quality: Quality }) {
         <Lightformer form="rect" intensity={1.2} color="#ffd8a8" position={[-4, 1, 2]} scale={[3, 4, 1]} />
         <Lightformer form="ring" intensity={1.5} color="#bfe3ff" position={[4, 2, -2]} scale={2} />
       </Environment>
-      <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} />}</Suspense>
+      <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} reducedMotion={reducedMotion} />}</Suspense>
       <ContactShadows position={[0, 0, 0]} opacity={0.45} blur={2.6} scale={6} far={2} resolution={hd ? 1024 : 256} />
       {visible && resting && <RestTicker />}
     </Canvas>

@@ -5,7 +5,7 @@ import {
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
-  PlanView, makePlan, runPlan, undoPlan, pipContext,
+  PlanView, makePlan, runPlan, undoPlan, cancelPlan, pipContext,
 } from "./api";
 import { allSteps } from "./plan";
 import { PlanAsk, PlanPanel } from "./planPanel";
@@ -16,6 +16,8 @@ import { DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
 import { Mood, PipStage, Quality } from "./pip/Pip";
+import { calmer, direct, initialDirector, loadPipSettings, PipSettings, savePipSettings, tick } from "./pip/director";
+import { onTaskMessage } from "./pip/taskEvents";
 import "./App.css";
 
 type ChatLine = { from: "pip" | "me"; text: string };
@@ -31,6 +33,11 @@ const JOBS: { id: Job; label: string; ready: boolean }[] = [
 export default function App() {
   const [memory, setMemory] = useState<Memory>({ name: null, facts: [], stored_in: null });
   const [mood, setMood] = useState<Mood>("idle");
+  // Pip's body language for real tasks comes from the engine's events, not from here.
+  const [director, setDirector] = useState(initialDirector);
+  const [pipSettings, setPipSettings] = useState<PipSettings>(loadPipSettings);
+  const settingsRef = useRef(pipSettings);
+  settingsRef.current = pipSettings;
   const [quality, setQuality] = useState<Quality>("hd");
   const [speech, setSpeech] = useState("Hi! I'm Pip. I keep your computer tidy, fast and safe.");
   const [suggestions, setSuggestions] = useState<OrganizeItem[]>([]);
@@ -59,6 +66,31 @@ export default function App() {
   const showingDownloads = useRef(false);
   // While a plan is open, its file IDs must stay valid, so new downloads don't trigger a rescan.
   showingDownloads.current = suggestions.length > 0 && !plan;
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let gone = false;
+    onTaskMessage((m) => setDirector((d) => direct(d, m, settingsRef.current, Date.now()))).then((f) => (gone ? f() : (stop = f)));
+    return () => {
+      gone = true;
+      stop?.();
+    };
+  }, []);
+
+  // Short poses (celebrate, a small "oh no", an alert) end on their own.
+  useEffect(() => {
+    if (director.until === null) return;
+    const t = window.setTimeout(() => setDirector((d) => tick(d, Date.now())), Math.max(0, director.until - Date.now()) + 20);
+    return () => window.clearTimeout(t);
+  }, [director.until]);
+
+  function changePipSettings(next: PipSettings) {
+    setPipSettings(next);
+    savePipSettings(next);
+  }
+
+  // While the engine is working on a task, its pose wins over chat moods.
+  const shownMood: Mood = director.pose !== "idle" ? calmer(director.pose, pipSettings) : mood;
 
   useEffect(() => {
     listRules().then(setRules).catch(() => {});
@@ -179,7 +211,7 @@ export default function App() {
       const done = await fileItem(s.id, folder);
       setSuggestions((list) => list.filter((x) => x.id !== s.id));
       setProposal(done.proposal);
-      say(`Filed ${s.file_name}${folder ? ` in ${folder}` : ` in ${s.destination}`}.`, "happy");
+      say(`Filed ${s.file_name}${folder ? ` in ${folder}` : ` in ${s.destination}`}.`);
     } catch (e) {
       say(`I couldn't move that one: ${String(e)}`);
     } finally {
@@ -216,7 +248,7 @@ export default function App() {
       setLastPlanBatch(r.filed > 0 ? r.batch : null);
       setSuggestions(await scanDownloads());
       const failed = r.failed.length ? ` ${r.failed.length} didn't move: ${r.failed.map(([n, why]) => `${n} (${why})`).join(", ")}.` : "";
-      say(`Done: I filed ${r.filed} file${r.filed === 1 ? "" : "s"}.${failed} You can undo the whole plan.`, r.filed ? "happy" : "talk");
+      say(`Done: I filed ${r.filed} file${r.filed === 1 ? "" : "s"}.${failed} You can undo the whole plan.`);
     } catch (e) {
       say(`The plan didn't run: ${String(e)}`);
     } finally {
@@ -232,7 +264,7 @@ export default function App() {
       setLastPlanBatch(null);
       setSuggestions(await scanDownloads());
       const failed = r.failed.length ? ` ${r.failed.length} couldn't go back: ${r.failed.map(([n, why]) => `${n} (${why})`).join(", ")}.` : "";
-      say(`I put back ${r.undone} file${r.undone === 1 ? "" : "s"}.${failed}`, "happy");
+      say(`I put back ${r.undone} file${r.undone === 1 ? "" : "s"}.${failed}`);
     } catch (e) {
       say(`I couldn't undo the plan: ${String(e)}`);
     } finally {
@@ -326,7 +358,6 @@ export default function App() {
         out.moved > 0
           ? `I moved ${out.moved} file${out.moved === 1 ? "" : "s"} (${gb(out.moved_bytes)}) to the Trash. Empty the Trash to get that space back.${skipped}`
           : `Nothing was moved.${skipped}`,
-        out.moved > 0 ? "happy" : "talk",
       );
       if (out.skipped.length) setSpace(await storageReport().then((v) => (setChoice(initialChoice(v)), v)));
     } catch (e) {
@@ -441,6 +472,14 @@ export default function App() {
             <option value="low">Battery saver</option>
           </select>
         </label>
+        <label className="quality">
+          <input
+            type="checkbox"
+            checked={pipSettings.reducedMotion}
+            onChange={(e) => changePipSettings({ ...pipSettings, reducedMotion: e.target.checked })}
+          />
+          Calm motion
+        </label>
       </header>
 
       <main className="layout">
@@ -449,7 +488,7 @@ export default function App() {
             {speech}
           </p>
           <div className="canvas">
-            <PipStage mood={mood} quality={quality} />
+            <PipStage mood={shownMood} quality={quality} reducedMotion={pipSettings.reducedMotion} />
           </div>
         </section>
 
@@ -469,7 +508,10 @@ export default function App() {
           <PlanAsk localAi={localAi} busy={busy} onAsk={askForPlan} />
 
           {plan && (
-            <PlanPanel view={plan} chosen={chosenSteps} setChosen={setChosenSteps} onRun={doPlan} onCancel={() => setPlan(null)} busy={busy} />
+            <PlanPanel view={plan} chosen={chosenSteps} setChosen={setChosenSteps} onRun={doPlan} onCancel={() => {
+              setPlan(null);
+              cancelPlan().catch(() => {});
+            }} busy={busy} />
           )}
 
           {lastPlanBatch !== null && (

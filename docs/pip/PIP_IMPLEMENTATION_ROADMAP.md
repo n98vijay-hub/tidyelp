@@ -29,7 +29,7 @@ Plan reviewed and approved by vijay on 10 December 2026.
 
 ### M2. Task events and verification in Rust (the foundation)
 
-Status: engine part merged (PR 13). App part: filing, plan runs, cleanup and plan undo send `pip://task` events (PR for this change). `apply_fix` (temp-file cleanup) does not send events yet: its files have no scan IDs.
+Status: done. Engine part PR 13, app part PR 14. `apply_fix` (temp-file cleanup) does not send events yet: its files have no scan IDs.
 
 Done first because every visible feature depends on it.
 
@@ -40,6 +40,8 @@ Done first because every visible feature depends on it.
 - Risk: touches `lib.rs`, which PR 10 also changes. Start after PR 10 merges.
 
 ### M3. Behaviour director and rig interface (no new visuals yet)
+
+Status: director, new poses on the stand-in, Calm motion setting and plan cancel are in the M3 PR. The rig interface (`PipRig`) moves to M4 with the jointed stand-in.
 
 - Create `src/pip/director.ts` (`PipBehaviorDirector`), `src/pip/taskStore.ts`, `src/pip/settings.ts` (`PipAccessibilitySettings`), `src/pip/rig.ts` (`PipRig` joint interface).
 - Subscribe to `pip://task` in `api.ts`; replace the ~12 hand-written `setMood` calls in `App.tsx` with director output.
