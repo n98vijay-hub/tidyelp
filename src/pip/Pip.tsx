@@ -13,6 +13,7 @@ import * as THREE from "three";
 import type { Pose } from "./director";
 import { blinkAt, BlinkState, gazeAngles, reachTrunk, scheduleBlink, TRUNK, Vec3 } from "./controllers";
 import { findRig, JointName, PipRig, trunkChain } from "./rig";
+import type { GestureFrame } from "./gestures";
 
 /** Pip's poses from the behaviour director, plus "talk" while chatting.
  *  "happy" is the older name for "celebrate". */
@@ -89,7 +90,13 @@ const LOOK: Record<string, Vec3> = {
   work: [0, 0.6, 2.2],
   side: [2.2, 1.4, 3],
   down: [0, 0.2, 2.5],
+  cards: [-2.4, 0.5, 2],
+  portals: [2.4, 0.5, 2],
 };
+
+/** Reads the gesture to play this frame (see gestures.ts), or null. Read every
+ *  frame, so a carry moves smoothly without re-rendering React. */
+export type GestureSource = () => GestureFrame | null;
 
 const TARGETS: Record<Mood, Target & { look: keyof typeof LOOK }> = {
   idle: { tiltZ: 0, leanX: 0, turnY: 0, lift: 0, ears: 0.35, reachZ: 0.12, reachY: -0.62, look: "user" },
@@ -110,10 +117,11 @@ const FIELDS = ["tiltZ", "leanX", "turnY", "lift", "ears", "reachZ", "reachY"] a
 
 /** Code-built stand-in with the artist rig's joint names (see rig.ts), driven
  *  by the same controllers the artist model will use. A prototype, not the final look. */
-function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean }) {
+function ShapePip({ mood, reducedMotion, gesture }: { mood: Mood; reducedMotion: boolean; gesture?: GestureSource }) {
   const root = useRef<THREE.Group>(null);
   const lids = useRef<THREE.Group>(null);
   const mouth = useRef<THREE.Mesh>(null);
+  const held = useRef<THREE.Group>(null);
   const rig = useRef<PipRig | null>(null);
   const trunkAngles = useRef<number[]>(new Array(TRUNK.lengths.length).fill(0));
   const blink = useRef<BlinkState>(scheduleBlink(1, Math.random));
@@ -137,12 +145,15 @@ function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean 
     if (!r) return;
     if (!rig.current) rig.current = findRig(r);
     const j = rig.current.joints;
-    const target = TARGETS[mood];
+    const g = gesture?.() ?? null;
+    // A gesture (a carry) steers the body and trunk; the pose still sets the face and ears.
+    const target = g ? { ...TARGETS[mood], ...g, look: g.look === "user" ? TARGETS[mood].look : g.look } : TARGETS[mood];
     const p = pose.current;
-    // Ease toward the pose; about a third of a second to settle.
-    const k = 1 - Math.exp(-Math.min(delta, 0.1) * 6);
+    // Ease toward the pose; about a third of a second to settle, quicker during a gesture.
+    const k = 1 - Math.exp(-Math.min(delta, 0.1) * (g ? 12 : 6));
     for (const key of FIELDS) p[key] += (target[key] - p[key]) * k;
     look.current.lerp(new THREE.Vector3(...LOOK[target.look]), k);
+    if (held.current) held.current.visible = !!g?.holding;
     const motion = reducedMotion ? 0.3 : 1;
     const busy = mood === "work" || mood === "recover";
     const joyful = mood === "celebrate" || mood === "happy";
@@ -201,7 +212,24 @@ function ShapePip({ mood, reducedMotion }: { mood: Mood; reducedMotion: boolean 
   // Each trunk joint holds a tapered piece and the next joint.
   const trunk = (i: number): React.ReactNode =>
     i >= TRUNK.lengths.length ? (
-      <group name="trunk_tip" />
+      <group name="trunk_tip">
+        {/* the file card Pip carries; shown only while a confirmed move is replayed */}
+        <group ref={held} visible={false} position={[0, -0.12, 0.04]} rotation={[0.3, 0, 0.15]}>
+          <mesh material={white}>
+            <boxGeometry args={[0.26, 0.32, 0.015]} />
+          </mesh>
+          <mesh position={[0, 0.1, 0.01]}>
+            <boxGeometry args={[0.18, 0.04, 0.005]} />
+            <meshStandardMaterial color="#0f7b6c" />
+          </mesh>
+          {[0.02, -0.04, -0.1].map((y) => (
+            <mesh key={y} position={[0, y, 0.01]}>
+              <boxGeometry args={[0.18, 0.02, 0.005]} />
+              <meshStandardMaterial color="#c9c9d6" />
+            </mesh>
+          ))}
+        </group>
+      </group>
     ) : (
       <group name={`trunk_0${i + 1}`}>
         <mesh material={skin} position={[0, -TRUNK.lengths[i] / 2, 0]} castShadow>
@@ -327,7 +355,17 @@ function RestTicker() {
   return null;
 }
 
-export function PipStage({ mood, quality, reducedMotion = false }: { mood: Mood; quality: Quality; reducedMotion?: boolean }) {
+export function PipStage({
+  mood,
+  quality,
+  reducedMotion = false,
+  gesture,
+}: {
+  mood: Mood;
+  quality: Quality;
+  reducedMotion?: boolean;
+  gesture?: GestureSource;
+}) {
   const hasModel = useHasModel();
   const [visible, setVisible] = useState(!document.hidden);
   const [resting, setResting] = useState(false);
@@ -363,7 +401,7 @@ export function PipStage({ mood, quality, reducedMotion = false }: { mood: Mood;
         <Lightformer form="rect" intensity={1.2} color="#ffd8a8" position={[-4, 1, 2]} scale={[3, 4, 1]} />
         <Lightformer form="ring" intensity={1.5} color="#bfe3ff" position={[4, 2, -2]} scale={2} />
       </Environment>
-      <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} reducedMotion={reducedMotion} />}</Suspense>
+      <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} reducedMotion={reducedMotion} gesture={gesture} />}</Suspense>
       <ContactShadows position={[0, 0, 0]} opacity={0.45} blur={2.6} scale={6} far={2} resolution={hd ? 1024 : 256} />
       {visible && resting && <RestTicker />}
     </Canvas>

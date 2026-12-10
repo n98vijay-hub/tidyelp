@@ -50,6 +50,8 @@ Status: director, new poses on the stand-in, Calm motion setting and plan cancel
 
 ### M4. Rigged stand-in and animation controller
 
+Status: done (prototype), PR 17. `src/pip/rig.ts` (joint names, `findRig` warns about missing joints on the artist model) and `src/pip/controllers.ts` (8-joint CCD trunk reach written for our chain instead of three.js `CCDIKSolver`, which needs a skinned mesh; clamped gaze; irregular blinks). Ears are one joint each and there are no blendshapes yet; those come with the artist model.
+
 - Rebuild the code Pip as jointed groups matching the rig contract (8-segment trunk, 3-bone ears, eyes, lids, jaw, tail, legs) so controllers work before the artist model exists. Still labelled a prototype.
 - Create `PipAnimationController`, `PipGestureLibrary`, `PipExpressionController`, `PipGazeController`, `PipBodyController`, `PipTrunkIK` (three.js `CCDIKSolver`).
 - `ArtistPip` uses the same controllers through `PipRig` when `public/models/pip.glb` exists; missing bones fall back gracefully and are logged.
@@ -57,6 +59,8 @@ Status: director, new poses on the stand-in, Calm motion setting and plan cancel
 - Parallel, outside code: vijay commissions the artist using architecture §4. I can prepare the brief as a separate doc.
 
 ### M5. Trunk interaction and task visualizer
+
+Status: done for file moves and trash, PR 18. `src/pip/visualizer.ts` (cards keyed by approved item IDs, replay queue, "done" messages held until the replay catches up), `src/pip/gestures.ts` (carry, stream, return), `src/pip/TaskBoard.tsx` (cards and folder portals over the stage). Checked in the Linux harness with a real 12-file plan. Not done yet: duplicate links and the storage meter; undo that partly fails keeps the cards where they are, because the engine reports only counts.
 
 - Create `PipTaskVisualizer` (file cards, folder portals, duplicate links, storage meter, warning marker) keyed by backend IDs.
 - Wire the choreography in architecture §5.3 for filing, plan runs, duplicates and storage cleanup, plus undo (cards carried back out).
