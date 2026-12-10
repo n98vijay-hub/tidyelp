@@ -8,6 +8,8 @@ use std::time::Duration;
 
 pub const JOBS: &[&str] = &["files", "storage", "speed", "scan", "fixes"];
 pub const OLLAMA_URL: &str = "http://127.0.0.1:11434";
+/// The local model Pip asks. Fixed in Rust so the interface can't pick another.
+pub const DEFAULT_MODEL: &str = "llama3.2";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -50,9 +52,33 @@ pub fn parse(text: &str) -> Option<Intent> {
     ok.then_some(intent)
 }
 
-/// Facts that look like private identity data are never stored.
+static EMAIL: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"[^\s@]+@[^\s@]+\.[^\s@]+").expect("valid regex"));
+static LONG_NUMBER: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\d[\d\s-]{5,}\d").expect("valid regex"));
+static SECRET_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)password|passcode|\bpin\b|account number|routing|credit card|\bcvv\b|api key|secret").expect("valid regex")
+});
+
+/// Facts that look like private data are never stored: identity numbers,
+/// email addresses, long numbers (accounts, cards, phones) and passwords.
 pub fn safe_to_remember(fact: &str) -> bool {
-    sensitive::detect(fact).is_none()
+    sensitive::detect(fact).is_none() && !EMAIL.is_match(fact) && !LONG_NUMBER.is_match(fact) && !SECRET_WORDS.is_match(fact)
+}
+
+/// Cleans up a fact before storing it: one line, at most 120 characters.
+/// Returns None if it's empty or private.
+pub fn clean_fact(fact: &str) -> Option<String> {
+    let one_line: String = fact.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t: String = one_line.chars().take(120).collect();
+    (!t.is_empty() && safe_to_remember(&t)).then_some(t)
+}
+
+/// Cleans up a name: one line, at most 40 characters, letters and simple punctuation.
+pub fn clean_name(name: &str) -> Option<String> {
+    let n: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+    let ok = !n.is_empty() && n.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'' | '.'));
+    ok.then_some(n)
 }
 
 #[derive(Deserialize)]
@@ -118,6 +144,18 @@ mod tests {
     fn never_remembers_identity_numbers() {
         assert!(!safe_to_remember("My SSN is 123-45-6789"));
         assert!(safe_to_remember("Prefers fewer pop-ups"));
+    }
+
+    #[test]
+    fn never_remembers_other_private_data() {
+        assert!(!safe_to_remember("Email is sam@example.com"));
+        assert!(!safe_to_remember("Card 4111 1111 1111 1111"));
+        assert!(!safe_to_remember("Phone 555-123-4567"));
+        assert!(!safe_to_remember("My password is hunter2"));
+        assert!(safe_to_remember("Works on the Q3 report"));
+        assert_eq!(clean_fact("  Likes   tidy\nfolders "), Some("Likes tidy folders".into()));
+        assert_eq!(clean_name("Sam"), Some("Sam".into()));
+        assert_eq!(clean_name("Robert'); DROP"), None);
     }
 
     #[test]

@@ -7,6 +7,7 @@ description = "Tidyelp's engine: file organizing, sensitive data detection, syst
 [dependencies]
 dirs = "7"
 regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -16,3 +17,6 @@ ureq = { version = "3.6.0", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
