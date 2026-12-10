@@ -88,6 +88,48 @@ export async function declineRule(p: Proposal): Promise<void> {
 
 export type DiskDay = { day: string; mount: string; total_gb: number; free_gb: number };
 
+export type Forecast = { mount: string; free_gb: number; gb_per_day: number; days_left: number; readings: number; text: string };
+export type Growing = { name: string; from_mb: number; to_mb: number; minutes: number };
+export type StartupItem = { name: string; source: string; enabled: boolean };
+export type CrashCount = { app: string; count: number };
+export type CareReport = {
+  forecast: Forecast | null;
+  disk_days: number;
+  growing: Growing[];
+  startup: StartupItem[];
+  crashes: CrashCount[];
+  crashes_supported: boolean;
+  startup_settings: boolean;
+};
+
+/** Read-only look ahead. Nothing here changes the computer. */
+export async function careReport(): Promise<CareReport> {
+  if (inTauri) return invoke("care_report");
+  return {
+    forecast: {
+      mount: "/",
+      free_gb: 38,
+      gb_per_day: 1.2,
+      days_left: 31,
+      readings: 14,
+      text: "At the rate of the last 14 days (about 1.2 GB a day), your main disk could be full in about 4 weeks. This is an estimate from past readings, not a promise.",
+    },
+    disk_days: 14,
+    growing: [{ name: "Example Browser", from_mb: 900, to_mb: 2400, minutes: 110 }],
+    startup: [
+      { name: "Cloud Sync", source: "Starts when you sign in", enabled: true },
+      { name: "Chat", source: "Starts when you sign in", enabled: false },
+    ],
+    crashes: [{ app: "Photo Editor", count: 3 }],
+    crashes_supported: true,
+    startup_settings: true,
+  };
+}
+
+export async function openStartupSettings(): Promise<void> {
+  if (inTauri) return invoke("open_startup_settings");
+}
+
 export async function diskHistory(): Promise<DiskDay[]> {
   if (inTauri) return invoke("disk_history");
   return [40, 38, 35, 41, 30].map((free, i) => ({ day: `2026-12-0${i + 1}`, mount: "/", total_gb: 512, free_gb: free }));
