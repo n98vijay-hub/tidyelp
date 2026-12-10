@@ -120,18 +120,19 @@ pub fn analyze(folders: &[PathBuf], downloads: Option<&Path>, installer_age: Dur
 }
 
 /// Sends files to the system Trash. Only paths inside one of `allowed_roots` are accepted.
+/// Returns the bytes moved. Disk space only comes back once the Trash is emptied.
 pub fn move_to_trash(paths: &[PathBuf], allowed_roots: &[PathBuf]) -> Result<u64, String> {
-    let mut freed = 0;
+    let mut moved = 0;
     for p in paths {
         let canon = p.canonicalize().map_err(|e| format!("{}: {e}", p.display()))?;
         let ok = allowed_roots.iter().filter_map(|r| r.canonicalize().ok()).any(|r| canon.starts_with(&r));
         if !ok {
             return Err(format!("{} is outside the folders Pip looks after", p.display()));
         }
-        freed += fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+        moved += fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
     }
     trash::delete_all(paths).map_err(|e| e.to_string())?;
-    Ok(freed)
+    Ok(moved)
 }
 
 #[cfg(test)]

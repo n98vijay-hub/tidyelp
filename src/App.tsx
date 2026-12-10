@@ -73,7 +73,7 @@ export default function App() {
           found.length === 0
             ? "Your Downloads folder is already tidy!"
             : `I found ${found.length} files and know where each one goes.` +
-                (secret ? ` ${secret} look private, so they stay on this computer.` : "") +
+                (secret ? ` ${secret} look private, so please check where they should go.` : "") +
                 " Approve the ones you like.",
         );
       } else if (job === "speed") {
@@ -94,7 +94,7 @@ export default function App() {
         const total = r.duplicate_bytes + r.installer_bytes;
         say(
           total > 0
-            ? `I can free ${gb(total)} from duplicates and old installers. Everything goes to the Trash, so you can get it back.`
+            ? `I found ${gb(total)} of duplicates and old installers. Anything you remove goes to the Trash, so you can get it back. The space comes back when you empty the Trash.`
             : "No duplicates or old installers. I listed your biggest files in case you want to look.",
         );
       } else if (job === "fixes") {
@@ -136,7 +136,7 @@ export default function App() {
     try {
       const freed = await trashFiles(paths);
       setSpace({ ...space, duplicates: [], old_installers: [], duplicate_bytes: 0, installer_bytes: 0 });
-      say(`Done! I freed ${gb(freed)}. It's all in the Trash if you need it.`, "happy");
+      say(`Done! I moved ${gb(freed)} to the Trash. Empty the Trash to get that space back, or restore anything you need from it.`, "happy");
     } catch (e) {
       say(`I couldn't clean up: ${String(e)}`);
     }
@@ -149,7 +149,7 @@ export default function App() {
     try {
       const freed = await applyFix(p.fix);
       setProblems((list) => (list ?? []).filter((x) => x.id !== p.id));
-      say(`Fixed! I moved ${gb(freed)} of old temporary files to the Trash.`, "happy");
+      say(`Done! I moved ${gb(freed)} of old temporary files to the Trash. Empty the Trash to get the space back.`, "happy");
     } catch (e) {
       say(`That fix didn't work: ${String(e)}`);
     }
@@ -253,7 +253,7 @@ export default function App() {
                       <span>
                         {s.destination} · {s.reason}
                       </span>
-                      {s.sensitive && <em>Private: stays on this computer</em>}
+                      {s.sensitive && <em>Looks private: check where it should go</em>}
                     </div>
                     <button type="button" onClick={() => approve(s)}>
                       Approve

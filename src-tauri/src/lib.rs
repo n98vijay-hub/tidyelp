@@ -69,7 +69,7 @@ fn storage_report() -> Result<storage::Report, String> {
     Ok(storage::analyze(&user_folders(), downloads.as_deref(), 30 * DAY, 1024 * 1024 * 1024))
 }
 
-/// Sends files the user picked to the Trash. Returns bytes freed.
+/// Sends files the user picked to the Trash. Returns bytes moved (freed only once the Trash is emptied).
 #[tauri::command(async)]
 fn trash_files(paths: Vec<PathBuf>) -> Result<u64, String> {
     storage::move_to_trash(&paths, &user_folders())
@@ -82,7 +82,7 @@ fn find_problems() -> Result<Vec<problems::Problem>, String> {
     Ok(problems::find(&status, temp_bytes))
 }
 
-/// Applies a fix after the user said yes. Returns bytes freed, where that applies.
+/// Applies a fix after the user said yes. Returns bytes moved to the Trash, where that applies.
 #[tauri::command(async)]
 fn apply_fix(fix: problems::Fix) -> Result<u64, String> {
     match fix {
