@@ -307,6 +307,8 @@ pub fn register_storage(db: &Db, r: &Report) -> Result<SpaceView> {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct TrashOutcome {
+    /// Journal batch of this cleanup (0 if nothing was attempted).
+    pub batch: i64,
     pub moved_bytes: u64,
     pub moved: usize,
     /// File name and reason for each item that was left alone.
@@ -318,6 +320,24 @@ pub struct TrashOutcome {
 /// must stay, and the copy that stays is re-checked to still be identical, so
 /// the last copy of a file can never be trashed.
 pub fn trash_items(db: &Db, ids: &[i64], roots: &[PathBuf]) -> Result<TrashOutcome> {
+    trash_items_reporting(db, ids, roots, &mut |_| {})
+}
+
+/// What happened to one item, reported as soon as it is known and checked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrashStep {
+    Trashed { item: i64, journal_entry: i64 },
+    Skipped { item: i64, reason: String },
+}
+
+/// Like `trash_items`, calling `on_step` after each item, so Pip can show
+/// progress. Steps are only reported as trashed after the check that the file left.
+pub fn trash_items_reporting(
+    db: &Db,
+    ids: &[i64],
+    roots: &[PathBuf],
+    on_step: &mut dyn FnMut(TrashStep),
+) -> Result<TrashOutcome> {
     let chosen: HashSet<i64> = ids.iter().copied().collect();
     let mut items = Vec::new();
     for id in &chosen {
@@ -348,7 +368,7 @@ pub fn trash_items(db: &Db, ids: &[i64], roots: &[PathBuf]) -> Result<TrashOutco
     }
 
     let batch = db.new_batch().map_err(db_err)?;
-    let mut out = TrashOutcome::default();
+    let mut out = TrashOutcome { batch, ..TrashOutcome::default() };
     for item in items {
         let name = item
             .path
@@ -356,11 +376,13 @@ pub fn trash_items(db: &Db, ids: &[i64], roots: &[PathBuf]) -> Result<TrashOutco
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if let Some(Err(why)) = item.group.and_then(|g| group_ok.get(&g)) {
+            on_step(TrashStep::Skipped { item: item.id, reason: why.clone() });
             out.skipped.push((name, why.clone()));
             continue;
         }
         // A duplicate must still have the content the scan hashed.
         if item.sha256.is_some() && !still_identical(&item, roots) {
+            on_step(TrashStep::Skipped { item: item.id, reason: "It changed since the scan".into() });
             out.skipped.push((name, "It changed since the scan".into()));
             continue;
         }
@@ -371,9 +393,11 @@ pub fn trash_items(db: &Db, ids: &[i64], roots: &[PathBuf]) -> Result<TrashOutco
                 db.remove_item(item.id).map_err(db_err)?;
                 out.moved += 1;
                 out.moved_bytes += item.fp.size;
+                on_step(TrashStep::Trashed { item: item.id, journal_entry: entry });
             }
             Err(e) => {
                 db.fail(entry, &e.to_string()).map_err(db_err)?;
+                on_step(TrashStep::Skipped { item: item.id, reason: e.to_string() });
                 out.skipped.push((name, e.to_string()));
             }
         }
@@ -782,6 +806,31 @@ mod tests {
         assert_eq!(out.moved, 0);
         assert_eq!(out.skipped.len(), 2);
         assert!(s.downloads.join("a.jpg").exists() && s.roots.documents.join("a.jpg").exists());
+    }
+
+    #[test]
+    fn reports_every_item_with_its_id() {
+        let s = setup();
+        fs::write(s.downloads.join("a.jpg"), "same").unwrap();
+        fs::write(s.roots.documents.join("a.jpg"), "same").unwrap();
+        let roots = all_roots(&s);
+        let r = crate::storage::analyze(&roots, Some(&s.downloads), Duration::ZERO, u64::MAX);
+        let view = register_storage(&s.db, &r).unwrap();
+        let ids: Vec<i64> = view.duplicates[0].copies.iter().map(|c| c.id).collect();
+        let mut steps = Vec::new();
+        let out = trash_items_reporting(&s.db, &ids, &roots, &mut |st| steps.push(st)).unwrap();
+        assert!(out.batch > 0);
+        let mut reported: Vec<i64> = steps
+            .iter()
+            .map(|st| match st {
+                TrashStep::Skipped { item, .. } => *item,
+                TrashStep::Trashed { .. } => panic!("the last copy must never be reported as trashed"),
+            })
+            .collect();
+        reported.sort();
+        let mut want = ids.clone();
+        want.sort();
+        assert_eq!(reported, want);
     }
 
     #[test]

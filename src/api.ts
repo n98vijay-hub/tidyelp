@@ -184,7 +184,7 @@ export type SpaceView = {
   installer_bytes: number;
   skipped_online_only: number;
 };
-export type TrashOutcome = { moved_bytes: number; moved: number; skipped: [string, string][] };
+export type TrashOutcome = { batch: number; moved_bytes: number; moved: number; skipped: [string, string][] };
 export type Fix = "free_space" | "clear_old_temp";
 export type Problem = { id: string; title: string; why: string; fix: Fix | null };
 export type ScanResult =
@@ -207,7 +207,7 @@ export async function storageReport(): Promise<SpaceView> {
 }
 
 export async function trashItems(ids: number[]): Promise<TrashOutcome> {
-  return inTauri ? invoke("trash_items", { ids }) : { moved_bytes: 0, moved: ids.length, skipped: [] };
+  return inTauri ? invoke("trash_items", { ids }) : { batch: 1, moved_bytes: 0, moved: ids.length, skipped: [] };
 }
 
 export async function findProblems(): Promise<Problem[]> {
