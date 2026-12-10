@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   applyFix, fileItem, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
   storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, DigestSettings, getDigestSettings,
@@ -17,7 +17,10 @@ import { BackgroundPanel, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import { calmer, direct, initialDirector, loadPipSettings, PipSettings, savePipSettings, tick } from "./pip/director";
-import { onTaskMessage } from "./pip/taskEvents";
+import { onTaskMessage, TaskMessage } from "./pip/taskEvents";
+import { advance, emptyVis, nextChange, phase, receive, Vis } from "./pip/visualizer";
+import { gestureAt } from "./pip/gestures";
+import { TaskBoard } from "./pip/TaskBoard";
 import "./App.css";
 
 type ChatLine = { from: "pip" | "me"; text: string };
@@ -67,10 +70,27 @@ export default function App() {
   // While a plan is open, its file IDs must stay valid, so new downloads don't trigger a rescan.
   showingDownloads.current = suggestions.length > 0 && !plan;
 
+  // The task visualizer replays confirmed results as cards; it holds "done"
+  // messages back from the director until the replay catches up.
+  const visRef = useRef<Vis>(emptyVis);
+  const [vis, setVis] = useState<Vis>(emptyVis);
+  const toDirector = (ms: TaskMessage[]) => {
+    for (const m of ms) setDirector((d) => direct(d, m, settingsRef.current, Date.now()));
+  };
+  const gesture = useCallback(() => {
+    const v = visRef.current;
+    return v.playing ? gestureAt(v.playing.motion, phase(v, Date.now())) : null;
+  }, []);
+
   useEffect(() => {
     let stop: (() => void) | undefined;
     let gone = false;
-    onTaskMessage((m) => setDirector((d) => direct(d, m, settingsRef.current, Date.now()))).then((f) => (gone ? f() : (stop = f)));
+    onTaskMessage((m) => {
+      const r = receive(visRef.current, m, Date.now(), settingsRef.current.reducedMotion);
+      visRef.current = r.vis;
+      setVis(r.vis);
+      toDirector(r.pass);
+    }).then((f) => (gone ? f() : (stop = f)));
     return () => {
       gone = true;
       stop?.();
@@ -83,6 +103,22 @@ export default function App() {
     const t = window.setTimeout(() => setDirector((d) => tick(d, Date.now())), Math.max(0, director.until - Date.now()) + 20);
     return () => window.clearTimeout(t);
   }, [director.until]);
+
+  const visNext = nextChange(vis);
+  useEffect(() => {
+    if (visNext === null) return;
+    let t: number | undefined;
+    const run = () => {
+      const r = advance(visRef.current, Date.now());
+      visRef.current = r.vis;
+      setVis(r.vis);
+      toDirector(r.pass);
+      // A timer that fires a little early tries again rather than stalling.
+      if (nextChange(r.vis) === visNext) t = window.setTimeout(run, 20);
+    };
+    t = window.setTimeout(run, Math.max(0, visNext - Date.now()) + 10);
+    return () => window.clearTimeout(t);
+  }, [visNext]);
 
   function changePipSettings(next: PipSettings) {
     setPipSettings(next);
@@ -488,8 +524,9 @@ export default function App() {
             {speech}
           </p>
           <div className="canvas">
-            <PipStage mood={shownMood} quality={quality} reducedMotion={pipSettings.reducedMotion} />
+            <PipStage mood={shownMood} quality={quality} reducedMotion={pipSettings.reducedMotion} gesture={gesture} />
           </div>
+          <TaskBoard vis={vis} />
         </section>
 
         <aside className="side">
