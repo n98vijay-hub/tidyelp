@@ -6,7 +6,7 @@
 // 2. Until that model exists, a stylized stand-in built from shapes here,
 //    with the same moods, so the rest of the app can be built against it.
 
-import { Canvas, useFrame } from "@react-three/fiber";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { ContactShadows, Environment, Lightformer, useAnimations, useGLTF } from "@react-three/drei";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
@@ -172,19 +172,43 @@ function ShapePip({ mood }: { mood: Mood }) {
   );
 }
 
+/** Seconds of idling before Pip slows down to save power. */
+export const REST_AFTER_S = 20;
+/** Frames per second while resting: enough for breathing and blinking. */
+export const REST_FPS = 12;
+
+/** While resting, asks for a new frame a few times a second instead of every screen refresh. */
+function RestTicker() {
+  const invalidate = useThree((s) => s.invalidate);
+  useEffect(() => {
+    const t = window.setInterval(() => invalidate(), 1000 / REST_FPS);
+    return () => window.clearInterval(t);
+  }, [invalidate]);
+  return null;
+}
+
 export function PipStage({ mood, quality }: { mood: Mood; quality: Quality }) {
   const hasModel = useHasModel();
   const [visible, setVisible] = useState(!document.hidden);
+  const [resting, setResting] = useState(false);
   useEffect(() => {
     const on = () => setVisible(!document.hidden);
     document.addEventListener("visibilitychange", on);
     return () => document.removeEventListener("visibilitychange", on);
   }, []);
+  // Full speed while Pip is doing something; after a quiet spell, a slower, gentler pace.
+  useEffect(() => {
+    setResting(false);
+    if (mood !== "idle") return;
+    const t = window.setTimeout(() => setResting(true), REST_AFTER_S * 1000);
+    return () => window.clearTimeout(t);
+  }, [mood]);
   const hd = quality === "hd";
   return (
     <Canvas
-      // Stop drawing when the window is hidden, so Pip costs nothing in the background.
-      frameloop={visible ? "always" : "never"}
+      // Stop drawing when the window is hidden, so Pip costs nothing in the background,
+      // and draw only a few frames a second while Pip is resting.
+      frameloop={!visible ? "never" : resting ? "demand" : "always"}
       dpr={hd ? [1, 2] : 1}
       shadows={hd}
       gl={{ antialias: hd, powerPreference: hd ? "high-performance" : "low-power" }}
@@ -201,6 +225,7 @@ export function PipStage({ mood, quality }: { mood: Mood; quality: Quality }) {
       </Environment>
       <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} />}</Suspense>
       <ContactShadows position={[0, 0, 0]} opacity={0.45} blur={2.6} scale={6} far={2} resolution={hd ? 1024 : 256} />
+      {visible && resting && <RestTicker />}
     </Canvas>
   );
 }

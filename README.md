@@ -20,10 +20,12 @@ Tidyelp is a desktop app for Windows and Mac with a friendly 3D elephant named *
 - **Fix problems:** spots a nearly full disk, memory pressure and piles of old temporary files, and fixes what it can after you say yes.
 - **Scan for viruses:** checks this week's downloads with Microsoft Defender (Windows) or ClamAV (Mac, Linux). Pip reports, it never deletes.
 - **Morning update:** a desktop notification each morning (8:00 by default, changeable) with files to sort, free space and anything to look at, while the app is open. If the computer was asleep, it arrives when it wakes up.
+- **Make a plan:** Pip proposes a plan for everything in Downloads, from its own suggestions or, with Ollama, from a goal in your words ("put everything from my Goa trip together"). The AI sees only file names, types and Pip's suggested folders, never contents, and private files are left out completely. The only thing a plan can do is file a file into a folder inside Documents; steps naming unknown files or unsafe folders are dropped and listed. You see every step grouped by folder, untick what you don't want, and the rest runs with the same checks and journal as single filings. "Undo the whole plan" puts it all back. Plans don't teach Pip filing rules.
+- **Pip knows what's going on:** Pip's greeting uses real measurements only, such as how much was downloaded this week and how free space changed since last week. With no data, Pip says nothing about it.
 - **Pip's AI:** if [Ollama](https://ollama.com) is installed (`ollama pull llama3.2`), Pip chats with a local AI model: nothing leaves the computer, answers are limited to Pip's own jobs, and identity numbers are never remembered. Without it, Pip uses built-in rules.
 - **Talk to Pip:** simple commands like "my laptop is slow" or "call me Sam".
 - **What Pip knows:** your name and the preferences Pip learned are listed, editable and deletable, with a "Forget everything" button. Pip refuses to remember numbers, emails and passwords.
-- **3D Pip:** breathing, blinking, ear flaps, trunk moves, and different motion while working, talking and celebrating. A **Battery saver** graphics mode is included, and Pip stops drawing when the window is hidden.
+- **3D Pip:** breathing, blinking, ear flaps, trunk moves, and different motion while working, talking and celebrating. A **Battery saver** graphics mode is included, Pip slows to 12 frames a second after 20 seconds of resting, and stops drawing when the window is hidden.
 
 Coming next: a background helper with quiet hours, a download safety guard, PDF and Word reading, and editable sorting rules. Later: Pip planning bigger cleanups for you to approve, and system fixes with a restore point.
 

@@ -5,7 +5,10 @@ import {
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
+  PlanView, makePlan, runPlan, undoPlan, pipContext,
 } from "./api";
+import { allSteps } from "./plan";
+import { PlanAsk, PlanPanel } from "./planPanel";
 import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./brain";
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
@@ -47,8 +50,12 @@ export default function App() {
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [diskDays, setDiskDays] = useState<DiskDay[]>([]);
   const [autostart, setAutostartState] = useState<boolean | null>(null);
+  const [plan, setPlan] = useState<PlanView | null>(null);
+  const [chosenSteps, setChosenSteps] = useState<Set<number>>(new Set());
+  const [lastPlanBatch, setLastPlanBatch] = useState<number | null>(null);
   const showingDownloads = useRef(false);
-  showingDownloads.current = suggestions.length > 0;
+  // While a plan is open, its file IDs must stay valid, so new downloads don't trigger a rescan.
+  showingDownloads.current = suggestions.length > 0 && !plan;
 
   useEffect(() => {
     listRules().then(setRules).catch(() => {});
@@ -73,12 +80,12 @@ export default function App() {
     // Move memory that older versions kept in the window into the database, once.
     const old = readOldMemory();
     const load = old ? importOldMemory(old.name, old.facts).then((m) => (clearOldMemory(), m)) : getMemory();
-    load
-      .then((m) => {
-        setMemory(m);
-        if (m.name) setSpeech(`Welcome back, ${m.name}! What should we do?`);
-      })
-      .catch(() => {});
+    Promise.all([load.catch(() => null), pipContext().catch(() => ({ lines: [] as string[] }))]).then(([m, ctx]) => {
+      if (m) setMemory(m);
+      const hello = m?.name ? `Welcome back, ${m.name}!` : "Hi! I'm Pip.";
+      const news = ctx.lines.slice(0, 2).join(" ");
+      if (m?.name || news) setSpeech(news ? `${hello} ${news}` : `${hello} What should we do?`);
+    });
   }, []);
 
   function refreshHistory() {
@@ -171,6 +178,59 @@ export default function App() {
       say(`Filed ${s.file_name}${folder ? ` in ${folder}` : ` in ${s.destination}`}.`, "happy");
     } catch (e) {
       say(`I couldn't move that one: ${String(e)}`);
+    } finally {
+      refreshHistory();
+    }
+  }
+
+  async function askForPlan(goal: string, useAi: boolean) {
+    setBusy(true);
+    setMood("work");
+    setSpeech(useAi ? "Thinking about a plan…" : "Putting a plan together…");
+    try {
+      const v = await makePlan(goal, useAi);
+      setPlan(v);
+      setSuggestions(v.items);
+      setChosenSteps(allSteps(v.plan));
+      const n = v.plan.steps.length;
+      say(n ? `Here's my plan: ${n} step${n === 1 ? "" : "s"}. Untick anything you don't want, then press Do.` : "There's nothing in Downloads for a plan.");
+    } catch (e) {
+      say(`I couldn't make a plan: ${String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doPlan() {
+    if (!plan) return;
+    setBusy(true);
+    setMood("work");
+    try {
+      const ids = plan.plan.steps.filter((s) => chosenSteps.has(s.item_id)).map((s) => s.item_id);
+      const r = await runPlan(ids);
+      setPlan(null);
+      setLastPlanBatch(r.filed > 0 ? r.batch : null);
+      setSuggestions(await scanDownloads());
+      const failed = r.failed.length ? ` ${r.failed.length} didn't move: ${r.failed.map(([n, why]) => `${n} (${why})`).join(", ")}.` : "";
+      say(`Done: I filed ${r.filed} file${r.filed === 1 ? "" : "s"}.${failed} You can undo the whole plan.`, r.filed ? "happy" : "talk");
+    } catch (e) {
+      say(`The plan didn't run: ${String(e)}`);
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
+  }
+
+  async function undoWholePlan() {
+    if (lastPlanBatch === null) return;
+    try {
+      const r = await undoPlan(lastPlanBatch);
+      setLastPlanBatch(null);
+      setSuggestions(await scanDownloads());
+      const failed = r.failed.length ? ` ${r.failed.length} couldn't go back: ${r.failed.map(([n, why]) => `${n} (${why})`).join(", ")}.` : "";
+      say(`I put back ${r.undone} file${r.undone === 1 ? "" : "s"}.${failed}`, "happy");
+    } catch (e) {
+      say(`I couldn't undo the plan: ${String(e)}`);
     } finally {
       refreshHistory();
     }
@@ -401,6 +461,21 @@ export default function App() {
               ))}
             </div>
           </div>
+
+          <PlanAsk localAi={localAi} busy={busy} onAsk={askForPlan} />
+
+          {plan && (
+            <PlanPanel view={plan} chosen={chosenSteps} setChosen={setChosenSteps} onRun={doPlan} onCancel={() => setPlan(null)} busy={busy} />
+          )}
+
+          {lastPlanBatch !== null && (
+            <div className="card">
+              <h2>Plan done</h2>
+              <button type="button" className="primary" onClick={undoWholePlan}>
+                Undo the whole plan
+              </button>
+            </div>
+          )}
 
           <DownloadsPanel
             items={suggestions}

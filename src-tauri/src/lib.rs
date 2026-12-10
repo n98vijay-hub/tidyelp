@@ -11,7 +11,8 @@ use tauri_plugin_notification::NotificationExt;
 use tidyelp_core::actions::{self, FilingRoots};
 use tidyelp_core::db::{Db, DiskDay, Entry, Fact};
 use tidyelp_core::rules::{self, Match, Rule};
-use tidyelp_core::{antivirus, brain, cloud, digest, organizer, problems, storage, system, watch};
+use tidyelp_core::planner::{self, Plan, PlanInput};
+use tidyelp_core::{antivirus, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -91,6 +92,120 @@ fn scan_download(id: i64, state: tauri::State<Store>) -> Result<antivirus::ScanR
         return Err("Pip only checks files in your Downloads folder".into());
     }
     Ok(antivirus::scan(&[path]))
+}
+
+// ---- Action Planner ----
+
+/// The plan the user is looking at. Only its steps can be run, by item ID.
+struct PlanState(Mutex<Option<Plan>>);
+
+#[derive(Serialize)]
+struct PlanView {
+    plan: Plan,
+    /// The fresh Downloads list the plan was made from (its IDs replace older ones).
+    items: Vec<actions::OrganizeItem>,
+    /// Why the plan came from Pip's suggestions when the AI was asked for, if it did.
+    note: Option<String>,
+}
+
+/// Plan inputs: everything in the list except private files, which keep Pip's private folder.
+fn plan_inputs(items: &[actions::OrganizeItem]) -> Vec<PlanInput> {
+    items
+        .iter()
+        .filter(|i| !i.sensitive)
+        .map(|i| PlanInput {
+            id: i.id,
+            file_name: i.file_name.clone(),
+            kind: rules::ext_of(&i.file_name),
+            category: i.category.clone(),
+            suggested: i.destination.split_once('/').map(|(_, f)| f.to_string()).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Scans Downloads and proposes a plan. With `use_ai`, asks the local model
+/// with the user's goal; otherwise, or if it doesn't answer, uses Pip's suggestions.
+/// Nothing is moved here.
+#[tauri::command(async)]
+fn make_plan(
+    goal: Option<String>,
+    use_ai: bool,
+    state: tauri::State<Store>,
+    plans: tauri::State<PlanState>,
+) -> Result<PlanView, String> {
+    let rules = db(&state)?.rules().map_err(|e| e.to_string())?;
+    let found = organizer::scan(&downloads_dir()?, &rules).map_err(|e| e.to_string())?;
+    let items = actions::register_organize(&*db(&state)?, &found, &filing_roots()?)?;
+    let inputs = plan_inputs(&items);
+    let goal = goal.unwrap_or_default();
+    let (plan, note) = if !use_ai || inputs.is_empty() {
+        (planner::from_rules(&inputs), None)
+    } else if !brain::local_available() {
+        (planner::from_rules(&inputs), Some("Pip's AI isn't running on this computer, so this plan uses Pip's suggestions.".into()))
+    } else {
+        match planner::ask_local(brain::DEFAULT_MODEL, &goal, &inputs) {
+            Some(p) => (p, None),
+            None => (planner::from_rules(&inputs), Some("Pip's AI didn't give a usable plan, so this one uses Pip's suggestions.".into())),
+        }
+    };
+    *plans.0.lock().map_err(|e| e.to_string())? = Some(plan.clone());
+    Ok(PlanView { plan, items, note })
+}
+
+#[derive(Serialize)]
+struct PlanRun {
+    /// Journal batch, to undo the whole plan.
+    batch: i64,
+    filed: usize,
+    failed: Vec<(String, String)>,
+}
+
+/// Runs the steps the user kept, by item ID, from the plan they previewed.
+/// Each step is checked and journaled like a single filing.
+#[tauri::command(async)]
+fn run_plan(item_ids: Vec<i64>, state: tauri::State<Store>, plans: tauri::State<PlanState>) -> Result<PlanRun, String> {
+    let plan = plans.0.lock().map_err(|e| e.to_string())?.take().ok_or("That plan is gone. Make a new one.")?;
+    let chosen: std::collections::HashSet<i64> = item_ids.into_iter().collect();
+    let (downloads, roots) = (downloads_dir()?, filing_roots()?);
+    let store = db(&state)?;
+    let batch = store.new_batch().map_err(|e| e.to_string())?;
+    let mut out = PlanRun { batch, filed: 0, failed: Vec::new() };
+    for step in plan.steps.iter().filter(|s| chosen.contains(&s.item_id)) {
+        match actions::file_item_in(&store, step.item_id, Some(&step.folder), Some(batch), false, &downloads, &roots) {
+            Ok(_) => out.filed += 1,
+            Err(why) => out.failed.push((step.file_name.clone(), why)),
+        }
+    }
+    Ok(out)
+}
+
+/// Puts back everything a plan moved.
+#[tauri::command(async)]
+fn undo_plan(batch: i64, state: tauri::State<Store>) -> Result<actions::BatchUndone, String> {
+    actions::undo_batch(&*db(&state)?, batch, &undo_roots())
+}
+
+// ---- What Pip can say about this computer ----
+
+#[tauri::command(async)]
+fn pip_context(state: tauri::State<Store>) -> Result<context::Context, String> {
+    let now = std::time::SystemTime::now();
+    let files: Vec<context::DownloadFile> = downloads_dir()
+        .ok()
+        .and_then(|d| watch::list(&d).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(path, seen)| {
+            let modified = std::time::UNIX_EPOCH + Duration::from_nanos(seen.mtime_ns.max(0) as u64);
+            context::DownloadFile {
+                size: seen.size,
+                age_secs: now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(0),
+                ext: rules::ext_of(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            }
+        })
+        .collect();
+    let days = db(&state)?.disk_history(14).map_err(|e| e.to_string())?;
+    Ok(context::build(&files, &days))
 }
 
 // ---- Filing rules ----
@@ -668,6 +783,7 @@ pub fn run() {
             }
             app.manage(Store(Mutex::new(store)));
             app.manage(DigestSettings(Mutex::new(settings)));
+            app.manage(PlanState(Mutex::new(None)));
             // Some Linux desktops have no tray; then closing the window quits as before.
             if let Err(e) = build_tray(app) {
                 eprintln!("No tray icon: {e}");
@@ -686,6 +802,10 @@ pub fn run() {
             scan_downloads,
             file_item,
             scan_download,
+            make_plan,
+            run_plan,
+            undo_plan,
+            pip_context,
             list_rules,
             save_rule,
             delete_rule,
