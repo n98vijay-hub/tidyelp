@@ -12,6 +12,7 @@
     "allow-get-pip-window",
     "allow-pip-open-main",
     "allow-pip-hide-for-hour",
-    "allow-pip-move-aside"
+    "allow-pip-move-aside",
+    "allow-power-status"
   ]
 }

@@ -26,13 +26,33 @@ Tidyelp is a desktop app for Windows and Mac with a friendly 3D elephant named *
 - **Pip's AI:** if [Ollama](https://ollama.com) is installed (`ollama pull llama3.2`), Pip chats with a local AI model: nothing leaves the computer, answers are limited to Pip's own jobs, and identity numbers are never remembered. Without it, Pip uses built-in rules.
 - **Talk to Pip:** simple commands like "my laptop is slow" or "call me Sam".
 - **What Pip knows:** your name and the preferences Pip learned are listed, editable and deletable, with a "Forget everything" button. Pip refuses to remember numbers, emails and passwords.
-- **3D Pip:** breathing, blinking, ear flaps, trunk moves, and different motion while working, talking and celebrating. A **Battery saver** graphics mode is included, Pip slows to 12 frames a second after 20 seconds of resting, and stops drawing when the window is hidden.
+- **3D Pip:** breathing, blinking, ear flaps, trunk moves, and different motion while working, talking and celebrating. Graphics are automatic by default (Pip slows down on a low battery where the computer reports it), Pip slows to 12 frames a second after 20 seconds of resting, and stops drawing when the window is hidden.
 
 Coming next: a background helper with quiet hours, a download safety guard, PDF and Word reading, and editable sorting rules. Later: Pip planning bigger cleanups for you to approve, and system fixes with a restore point.
 
-## The HD Pip model
+## Pip's body and desktop presence
 
-The Pip you see now is a stand-in built in code. The plan is a high-definition model made by a 3D artist. Put it at `public/models/pip.glb` with animation clips named `Idle`, `Work`, `Happy` and `Talk`, and the app uses it automatically. Export it without Draco or Meshopt compression: the app blocks the decoders those need from the internet.
+Status words: **Implemented** (built and tested), **Partially implemented** (works, with gaps listed), **Prototype** (works but not the final quality), **Planned**, **Not supported**.
+
+| Feature | Status | Notes |
+|---|---|---|
+| Task events from the engine (`pip://task`) | Implemented | Filing, plans, cleanup and undo report each step after it's checked on disk. Temp-file cleanup doesn't report steps yet. |
+| Poses that follow real events | Implemented | No celebration until the engine has verified the result. |
+| Pip's 3D body | Prototype | Built in code with the same joint names as the artist rig. The final model comes from a 3D artist ([brief](docs/pip/PIP_ARTIST_BRIEF.md)). |
+| Natural blinks, eye gaze, trunk reach | Implemented | On the stand-in; the artist model plugs into the same joints. |
+| File cards carried into folders | Partially implemented | Moves and trash. Duplicate links and a storage meter are planned. |
+| Desktop Pip window | Partially implemented | Off by default. No file permissions, drag, click to open, hide for 1 hour, steps aside, hides for fullscreen apps on Windows. Mac and Linux have no fullscreen detection yet. Transparency needs checking on real Windows and Mac. |
+| Calm motion | Implemented | Follows the system's reduced-motion setting until you choose. |
+| Battery saver | Partially implemented | "Automatic" slows Pip on battery at 30% or less on Windows and Linux. On a Mac, pick "Battery saver" yourself. |
+| Keyboard and screen readers | Partially implemented | Every action is a button; speech bubbles and file cards are read out. Not yet tested with a screen reader on Windows or Mac. |
+| Idle CPU and GPU budgets | Planned | Needs measuring on real Windows and Mac laptops. |
+| Voice (push to talk) | Planned | Release 2. |
+| Memory Garden | Planned | Release 2. |
+| Walking around the desktop | Not supported | By design: Pip stays in its window. |
+
+### The artist model
+
+Put the artist's model at `public/models/pip.glb` and the app uses it automatically. It must use the joint names and animation clips in [the artist brief](docs/pip/PIP_ARTIST_BRIEF.md); the app lists any missing joints in the developer console. Export it without Draco or Meshopt compression: the app blocks the decoders those need from the internet.
 
 ## How the code is laid out
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ASK_AGAIN_AFTER_MS, calmer, Director, direct, initialDirector, PipSettings, tick } from "./director";
 import { TaskMessage, TaskState, TaskEvent } from "./taskEvents";
 
-const loud: PipSettings = { reducedMotion: false, quiet: false };
+const loud: PipSettings = { reducedMotion: false, quiet: false, graphics: "auto" as const };
 
 function msg(state: TaskState, event: TaskEvent, task = 1): TaskMessage {
   return { task, state, event };
@@ -60,18 +60,18 @@ describe("Pip's behaviour director", () => {
   });
 
   it("quiet mode keeps the body language but says nothing", () => {
-    const d = play(verifiedRun, { reducedMotion: false, quiet: true });
+    const d = play(verifiedRun, { reducedMotion: false, quiet: true, graphics: "auto" as const });
     expect(d.pose).toBe("celebrate");
     expect(d.line).toBeNull();
   });
 
   it("reduced motion drops the celebration jump", () => {
-    const d = play(verifiedRun, { reducedMotion: true, quiet: false });
+    const d = play(verifiedRun, { reducedMotion: true, quiet: false, graphics: "auto" as const });
     expect(d.pose).toBe("idle");
     expect(d.line).toBe("Done. I checked every file.");
-    expect(calmer("celebrate", { reducedMotion: true, quiet: false })).toBe("idle");
-    expect(calmer("alert", { reducedMotion: true, quiet: false })).toBe("observe");
-    expect(calmer("work", { reducedMotion: true, quiet: false })).toBe("work");
+    expect(calmer("celebrate", { reducedMotion: true, quiet: false, graphics: "auto" as const })).toBe("idle");
+    expect(calmer("alert", { reducedMotion: true, quiet: false, graphics: "auto" as const })).toBe("observe");
+    expect(calmer("work", { reducedMotion: true, quiet: false, graphics: "auto" as const })).toBe("work");
   });
 
   it("short poses end on their own", () => {

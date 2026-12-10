@@ -15,7 +15,8 @@ import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
-import { Mood, PipStage, Quality } from "./pip/Pip";
+import { Mood, PipStage } from "./pip/Pip";
+import { Graphics, useSavingPower } from "./pip/power";
 import { calmer, direct, initialDirector, loadPipSettings, PipSettings, savePipSettings, tick } from "./pip/director";
 import { onTaskMessage, TaskMessage } from "./pip/taskEvents";
 import { advance, emptyVis, nextChange, phase, receive, Vis } from "./pip/visualizer";
@@ -39,9 +40,9 @@ export default function App() {
   // Pip's body language for real tasks comes from the engine's events, not from here.
   const [director, setDirector] = useState(initialDirector);
   const [pipSettings, setPipSettings] = useState<PipSettings>(loadPipSettings);
+  const savingPower = useSavingPower(pipSettings.graphics);
   const settingsRef = useRef(pipSettings);
   settingsRef.current = pipSettings;
-  const [quality, setQuality] = useState<Quality>("hd");
   const [speech, setSpeech] = useState("Hi! I'm Pip. I keep your computer tidy, fast and safe.");
   const [suggestions, setSuggestions] = useState<OrganizeItem[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
@@ -514,7 +515,8 @@ export default function App() {
         </h1>
         <label className="quality">
           Graphics
-          <select value={quality} onChange={(e) => setQuality(e.target.value as Quality)}>
+          <select value={pipSettings.graphics} onChange={(e) => changePipSettings({ ...pipSettings, graphics: e.target.value as Graphics })}>
+            <option value="auto">Automatic (saves battery when low)</option>
             <option value="hd">High definition</option>
             <option value="low">Battery saver</option>
           </select>
@@ -534,8 +536,8 @@ export default function App() {
           <p className="bubble" aria-live="polite">
             {speech}
           </p>
-          <div className="canvas">
-            <PipStage mood={shownMood} quality={quality} reducedMotion={pipSettings.reducedMotion} gesture={gesture} />
+          <div className="canvas" aria-hidden="true">
+            <PipStage mood={shownMood} quality={savingPower ? "low" : "hd"} lowPower={savingPower} reducedMotion={pipSettings.reducedMotion || savingPower} gesture={gesture} />
           </div>
           <TaskBoard vis={vis} />
         </section>

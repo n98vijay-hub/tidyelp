@@ -5,6 +5,7 @@
 // verified success; failures show as failures; nothing here can start work.
 
 import { applyTaskMessage, TaskBook, TaskMessage } from "./taskEvents";
+import type { Graphics } from "./power";
 
 /** What Pip's body is doing. Each pose maps to an animation in Pip.tsx. */
 export type Pose =
@@ -24,6 +25,8 @@ export type PipSettings = {
   reducedMotion: boolean;
   /** Pip doesn't speak on its own; it only answers. */
   quiet: boolean;
+  /** Graphics and battery saver: automatic, always detailed, or always saving. */
+  graphics: Graphics;
 };
 
 export type Director = {
@@ -136,12 +139,13 @@ export function loadPipSettings(): PipSettings {
       return {
         reducedMotion: typeof raw.reducedMotion === "boolean" ? raw.reducedMotion : systemReduced,
         quiet: raw.quiet === true,
+        graphics: raw.graphics === "hd" || raw.graphics === "low" ? raw.graphics : "auto",
       };
     }
   } catch {
     /* nothing stored */
   }
-  return { reducedMotion: systemReduced, quiet: false };
+  return { reducedMotion: systemReduced, quiet: false, graphics: "auto" };
 }
 
 export function savePipSettings(s: PipSettings) {

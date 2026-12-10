@@ -417,6 +417,7 @@ mod tests {
             "allow-pip-open-main",
             "allow-pip-hide-for-hour",
             "allow-pip-move-aside",
+            "allow-power-status",
         ];
         for p in cap["permissions"].as_array().unwrap() {
             let p = p.as_str().expect("plain permission names only, no scopes");
