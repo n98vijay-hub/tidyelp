@@ -38,21 +38,20 @@ export function fromModel(i: BrainIntent): Intent {
   return { kind: "unknown", reply: i.reply };
 }
 
-export const DEFAULT_MODEL = "llama3.2";
+const OLD_KEY = "tidyelp.memory.v1";
 
-const KEY = "tidyelp.memory.v1";
-export type Memory = { name: string | null; facts: string[] };
-
-export function loadMemory(): Memory {
+/** What earlier versions kept in the window's local storage, so it can be
+ *  moved into the database once. Returns null if there is nothing. */
+export function readOldMemory(): { name: string | null; facts: string[] } | null {
   try {
-    const m = JSON.parse(localStorage.getItem(KEY) ?? "");
-    if (m && Array.isArray(m.facts)) return m;
+    const m = JSON.parse(localStorage.getItem(OLD_KEY) ?? "");
+    if (m && Array.isArray(m.facts)) return { name: typeof m.name === "string" ? m.name : null, facts: m.facts.filter((f: unknown) => typeof f === "string") };
   } catch {
-    /* first run */
+    /* nothing stored */
   }
-  return { name: null, facts: [] };
+  return null;
 }
 
-export function saveMemory(m: Memory) {
-  localStorage.setItem(KEY, JSON.stringify(m));
+export function clearOldMemory() {
+  localStorage.removeItem(OLD_KEY);
 }
