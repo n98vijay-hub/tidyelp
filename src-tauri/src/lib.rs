@@ -16,6 +16,8 @@ use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
 use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, TaskHub, TaskId, TaskKind, TaskMessage};
 use tidyelp_core::{antivirus, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
+mod pipwin;
+
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 // ---- Pip's task events ----
@@ -920,7 +922,7 @@ fn open_startup_settings() -> Result<(), String> {
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
-fn show_main(app: &tauri::AppHandle) {
+pub(crate) fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
@@ -956,8 +958,9 @@ fn build_tray(app: &tauri::App) -> Result<(), String> {
 fn make_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Tidyelp", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause download alerts for 1 hour", true, None::<&str>)?;
+    let pip = MenuItem::with_id(app, "pip", "Hide or show desktop Pip", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Tidyelp", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &pause, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &pause, &pip, &quit])?;
     let pause_item = pause.clone();
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("Tidyelp")
@@ -974,6 +977,11 @@ fn make_tray(app: &tauri::App) -> tauri::Result<()> {
                     PAUSED_UNTIL.store(now + 3600, Ordering::Relaxed);
                     let _ = pause_item.set_text("Resume download alerts");
                 }
+            }
+            // Hides the desktop Pip for an hour, or brings it back early.
+            "pip" => {
+                let hidden = app.state::<pipwin::PipWindowState>().0.lock().map(|s| s.hidden_until > tidyelp_core::db::now()).unwrap_or(false);
+                let _ = if hidden { pipwin::unhide(app) } else { pipwin::hide_for(app, 3600) };
             }
             "quit" => app.exit(0),
             _ => {}
@@ -999,6 +1007,12 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .on_window_event(|window, event| {
+            if window.label() == pipwin::LABEL {
+                if let tauri::WindowEvent::Moved(p) = event {
+                    pipwin::moved(window.app_handle(), p.x, p.y);
+                }
+                return;
+            }
             // With a tray icon, closing the window keeps Pip running in the tray.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && HAS_TRAY.load(Ordering::Relaxed)
@@ -1031,6 +1045,7 @@ pub fn run() {
                 by_batch: std::collections::HashMap::new(),
             })));
             app.manage(GrowthState(Mutex::new(care::Growth::default())));
+            app.manage(pipwin::PipWindowState(Mutex::new(pipwin::load(&handle))));
             // Some Linux desktops have no tray; then closing the window quits as before.
             if let Err(e) = build_tray(app) {
                 eprintln!("No tray icon: {e}");
@@ -1039,6 +1054,13 @@ pub fn run() {
             let at_login = std::env::args().any(|a| a == "--hidden");
             if !(at_login && HAS_TRAY.load(Ordering::Relaxed)) {
                 show_main(&handle);
+            }
+            // The desktop Pip, if the user turned it on. Off by default.
+            let hidden_for = app.state::<pipwin::PipWindowState>().0.lock().map(|s| s.hidden_until - tidyelp_core::db::now()).unwrap_or(0);
+            if hidden_for > 0 {
+                let _ = pipwin::hide_for(&handle, hidden_for);
+            } else if let Err(e) = pipwin::open(&handle) {
+                eprintln!("Couldn't show desktop Pip: {e}");
             }
             start_digest_timer(handle.clone());
             start_growth_sampler(handle.clone());
@@ -1084,7 +1106,12 @@ pub fn run() {
             set_digest_settings,
             send_digest_now,
             ask_pip,
-            local_ai_available
+            local_ai_available,
+            pipwin::get_pip_window,
+            pipwin::set_pip_window,
+            pipwin::pip_open_main,
+            pipwin::pip_hide_for_hour,
+            pipwin::show_pip_now
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

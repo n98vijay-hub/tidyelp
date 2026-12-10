@@ -69,6 +69,8 @@ Status: done for file moves and trash, PR 18. `src/pip/visualizer.ts` (cards key
 
 ### M6. Desktop companion window
 
+Status: core done, PR 19. Off by default; turned on in "Pip on your desktop" settings. Every app command now needs a permission (`build.rs` app manifest), and `capabilities/pip.json` gives the Pip window only event listening, dragging, open Tidyelp, hide for an hour and read its own options (a Rust test checks this). Drag with position saved per monitor and pulled back on screen, click to open Tidyelp, hide for 1 hour (button, tray, survives restart), keep-on-top and quiet options, speech bubble from engine events. Not done yet: moving aside when the cursor lingers, fullscreen detection (Windows first), onboarding offer. Transparency can't be checked in the Xvfb harness (no compositor); needs a look on real Windows and Mac.
+
 - New `pip` window (transparent, frameless, skipTaskbar, opt-in always-on-top), `src/pipWindow.tsx`, `capabilities/pip.json` with no file commands.
 - Drag, position memory per monitor, clamp on monitor change, hide/show from tray, quiet mode, focus mode, off switch (default: off until the user turns it on in onboarding).
 - Move aside when the cursor lingers over Pip.
