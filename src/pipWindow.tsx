@@ -9,6 +9,7 @@ import { PipStage } from "./pip/Pip";
 import { calmer, direct, initialDirector, loadPipSettings, tick } from "./pip/director";
 import { onTaskMessage } from "./pip/taskEvents";
 import { bubbleFor } from "./pip/bubble";
+import { useSavingPower } from "./pip/power";
 import "./pipWindow.css";
 
 const BUBBLE_MS = 6000;
@@ -21,6 +22,7 @@ export default function PipWindowApp() {
   const [bubble, setBubble] = useState<string | null>(null);
   const [opts, setOpts] = useState<PipWindow | null>(null);
   const settings = loadPipSettings();
+  const saving = useSavingPower(settings.graphics);
   const quiet = useRef(false);
   quiet.current = !!opts?.quiet;
 
@@ -90,6 +92,15 @@ export default function PipWindowApp() {
       onPointerUp={onPointerUp}
       onPointerEnter={startLinger}
       onPointerLeave={stopLinger}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          pipOpenMain();
+        }
+      }}
+      role="button"
+      tabIndex={0}
+      aria-label="Pip. Press Enter to open Tidyelp."
       title="Click to open Tidyelp, drag to move"
     >
       {bubble && (
@@ -97,8 +108,8 @@ export default function PipWindowApp() {
           {bubble}
         </p>
       )}
-      <div className="pipwin-stage">
-        <PipStage mood={pose} quality="low" reducedMotion={settings.reducedMotion || !!opts?.quiet} />
+      <div className="pipwin-stage" aria-hidden="true">
+        <PipStage mood={pose} quality="low" lowPower={saving} reducedMotion={settings.reducedMotion || !!opts?.quiet || saving} />
       </div>
       <button
         className="pipwin-hide"

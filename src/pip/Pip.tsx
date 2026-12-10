@@ -359,11 +359,14 @@ export function PipStage({
   mood,
   quality,
   reducedMotion = false,
+  lowPower = false,
   gesture,
 }: {
   mood: Mood;
   quality: Quality;
   reducedMotion?: boolean;
+  /** Battery saver: Pip always runs at the slow resting pace. */
+  lowPower?: boolean;
   gesture?: GestureSource;
 }) {
   const hasModel = useHasModel();
@@ -386,7 +389,7 @@ export function PipStage({
     <Canvas
       // Stop drawing when the window is hidden, so Pip costs nothing in the background,
       // and draw only a few frames a second while Pip is resting.
-      frameloop={!visible ? "never" : resting ? "demand" : "always"}
+      frameloop={!visible ? "never" : resting || lowPower ? "demand" : "always"}
       dpr={hd ? [1, 2] : 1}
       shadows={hd}
       gl={{ antialias: hd, powerPreference: hd ? "high-performance" : "low-power" }}
@@ -403,7 +406,7 @@ export function PipStage({
       </Environment>
       <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} reducedMotion={reducedMotion} gesture={gesture} />}</Suspense>
       <ContactShadows position={[0, 0, 0]} opacity={0.45} blur={2.6} scale={6} far={2} resolution={hd ? 1024 : 256} />
-      {visible && resting && <RestTicker />}
+      {visible && (resting || lowPower) && <RestTicker />}
     </Canvas>
   );
 }

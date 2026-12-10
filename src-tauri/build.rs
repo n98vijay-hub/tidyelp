@@ -47,6 +47,7 @@ const COMMANDS: &[&str] = &[
     "pip_hide_for_hour",
     "show_pip_now",
     "pip_move_aside",
+    "power_status",
 ];
 
 fn main() {

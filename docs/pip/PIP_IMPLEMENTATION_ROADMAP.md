@@ -86,6 +86,8 @@ Status: core done, PR 19. Off by default; turned on in "Pip on your desktop" set
 
 ### M8. Performance, accessibility, docs
 
+Status: partly done, PR 21. Battery saver (automatic on Windows and Linux at 30% or less on battery; manual on Mac), keyboard access to the desktop Pip, 3D canvases hidden from screen readers so the bubble and cards are what's read, README status table. Still to do: measure idle CPU/GPU on real laptops and set budgets; test with Narrator and VoiceOver.
+
 - Measure idle CPU/GPU for the main and Pip windows on Windows and Mac laptops; set budgets from measurements, not guesses.
 - Battery saver: drop to minimal animation when on battery below a threshold (user setting).
 - Keyboard access to every Pip action; screen-reader text for every speech bubble and card.

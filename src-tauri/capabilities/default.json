@@ -53,6 +53,7 @@
     "allow-pip-open-main",
     "allow-pip-hide-for-hour",
     "allow-show-pip-now",
-    "allow-pip-move-aside"
+    "allow-pip-move-aside",
+    "allow-power-status"
   ]
 }

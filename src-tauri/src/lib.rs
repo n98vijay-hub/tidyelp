@@ -17,6 +17,7 @@ use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, T
 use tidyelp_core::{antivirus, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 mod pipwin;
+mod power;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -1113,7 +1114,8 @@ pub fn run() {
             pipwin::pip_open_main,
             pipwin::pip_hide_for_hour,
             pipwin::show_pip_now,
-            pipwin::pip_move_aside
+            pipwin::pip_move_aside,
+            power::power_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
