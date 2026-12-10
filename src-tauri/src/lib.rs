@@ -309,6 +309,16 @@ fn run_plan(
     Ok(out)
 }
 
+/// Closes the plan on screen without running it. Its approval can't be used after.
+#[tauri::command(async)]
+fn cancel_plan(plans: tauri::State<PlanState>, task_state: tauri::State<TaskState>) -> Result<(), String> {
+    let pending = plans.0.lock().map_err(|e| e.to_string())?.take();
+    if let Some(task) = pending.and_then(|p| p.task) {
+        let _ = tasks(&task_state)?.hub.cancel(task);
+    }
+    Ok(())
+}
+
 /// Puts back everything a plan moved.
 #[tauri::command(async)]
 fn undo_plan(batch: i64, state: tauri::State<Store>, task_state: tauri::State<TaskState>) -> Result<actions::BatchUndone, String> {
@@ -1042,6 +1052,7 @@ pub fn run() {
             scan_download,
             make_plan,
             run_plan,
+            cancel_plan,
             undo_plan,
             pip_context,
             list_rules,

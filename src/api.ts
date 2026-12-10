@@ -339,6 +339,11 @@ export async function runPlan(itemIds: number[]): Promise<PlanRun> {
   return inTauri ? invoke("run_plan", { itemIds }) : { batch: 1, filed: itemIds.length, failed: [] };
 }
 
+/** Closes the plan on screen without doing anything; its approval can't be used after. */
+export async function cancelPlan(): Promise<void> {
+  if (inTauri) await invoke("cancel_plan");
+}
+
 export async function undoPlan(batch: number): Promise<BatchUndone> {
   return inTauri ? invoke("undo_plan", { batch }) : { undone: 1, failed: [] };
 }
