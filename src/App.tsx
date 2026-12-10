@@ -1,5 +1,8 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { applySuggestion, scanDownloads, Status, Suggestion, systemStatus, undoLast } from "./api";
+import {
+  applyFix, applySuggestion, fileName, findProblems, gb, Problem, scanDownloads, scanForViruses, Status, StorageReport,
+  storageReport, Suggestion, systemStatus, trashFiles, undoLast,
+} from "./api";
 import { Job, loadMemory, Memory, saveMemory, understand } from "./brain";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import "./App.css";
@@ -9,9 +12,9 @@ type ChatLine = { from: "pip" | "me"; text: string };
 const JOBS: { id: Job; label: string; ready: boolean }[] = [
   { id: "files", label: "Tidy my downloads", ready: true },
   { id: "speed", label: "Check my computer", ready: true },
-  { id: "storage", label: "Free up space", ready: false },
-  { id: "fixes", label: "Fix problems", ready: false },
-  { id: "scan", label: "Scan for viruses", ready: false },
+  { id: "storage", label: "Free up space", ready: true },
+  { id: "fixes", label: "Fix problems", ready: true },
+  { id: "scan", label: "Scan for viruses", ready: true },
 ];
 
 export default function App() {
@@ -23,6 +26,8 @@ export default function App() {
   );
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
+  const [space, setSpace] = useState<StorageReport | null>(null);
+  const [problems, setProblems] = useState<Problem[] | null>(null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -67,6 +72,28 @@ export default function App() {
             `Memory is ${Math.round(s.memory_used_pct)}% used` +
             (s.top_apps[0] ? `, mostly by ${s.top_apps[0].name}.` : "."),
         );
+      } else if (job === "storage") {
+        setSpeech("Let me see what's taking up your space…");
+        const r = await storageReport();
+        setSpace(r);
+        const total = r.duplicate_bytes + r.installer_bytes;
+        say(
+          total > 0
+            ? `I can free ${gb(total)} from duplicates and old installers. Everything goes to the Trash, so you can get it back.`
+            : "No duplicates or old installers. I listed your biggest files in case you want to look.",
+        );
+      } else if (job === "fixes") {
+        setSpeech("Reading how your computer is doing…");
+        const p = await findProblems();
+        setProblems(p);
+        say(p.length ? `I found ${p.length} thing${p.length > 1 ? "s" : ""} to look at. I'll ask before fixing anything.` : "No problems found. Your computer looks healthy!", p.length ? "talk" : "happy");
+      } else if (job === "scan") {
+        setSpeech("Scanning the files you downloaded this week…");
+        const r = await scanForViruses();
+        if (r.result === "clean") say(`All clean! ${r.engine} checked ${r.files} recent download${r.files === 1 ? "" : "s"}.`, "happy");
+        else if (r.result === "threats") say(`${r.engine} flagged ${r.found.map(fileName).join(", ")}. Don't open ${r.found.length > 1 ? "them" : "it"}. Your antivirus can quarantine it.`);
+        else if (r.result === "no_engine") say(r.hint);
+        else say(`The scan didn't finish: ${r.message}`);
       }
     } catch (e) {
       say(`Oops, something went wrong: ${String(e)}`);
@@ -83,6 +110,33 @@ export default function App() {
       say(`Filed ${s.file_name} in ${s.destination}.`, "happy");
     } catch (e) {
       say(`I couldn't move that one: ${String(e)}`);
+    }
+  }
+
+  async function cleanUp() {
+    if (!space) return;
+    const paths = [...space.duplicates.flatMap((d) => d.extra.map((f) => f.path)), ...space.old_installers.map((f) => f.path)];
+    if (paths.length === 0) return;
+    setMood("work");
+    try {
+      const freed = await trashFiles(paths);
+      setSpace({ ...space, duplicates: [], old_installers: [], duplicate_bytes: 0, installer_bytes: 0 });
+      say(`Done! I freed ${gb(freed)}. It's all in the Trash if you need it.`, "happy");
+    } catch (e) {
+      say(`I couldn't clean up: ${String(e)}`);
+    }
+  }
+
+  async function fix(p: Problem) {
+    if (!p.fix) return;
+    if (p.fix === "free_space") return runJob("storage");
+    setMood("work");
+    try {
+      const freed = await applyFix(p.fix);
+      setProblems((list) => (list ?? []).filter((x) => x.id !== p.id));
+      say(`Fixed! I moved ${gb(freed)} of old temporary files to the Trash.`, "happy");
+    } catch (e) {
+      say(`That fix didn't work: ${String(e)}`);
     }
   }
 
@@ -164,6 +218,54 @@ export default function App() {
               <button type="button" className="link" onClick={undo}>
                 Undo last move
               </button>
+            </div>
+          )}
+
+          {space && (
+            <div className="card">
+              <h2>Free up space</h2>
+              <ul className="facts">
+                <li>Duplicate copies: {space.duplicates.reduce((n, d) => n + d.extra.length, 0)} files, {gb(space.duplicate_bytes)}</li>
+                <li>Old installers in Downloads: {space.old_installers.length} files, {gb(space.installer_bytes)}</li>
+              </ul>
+              {space.duplicate_bytes + space.installer_bytes > 0 && (
+                <button type="button" className="primary" onClick={cleanUp}>
+                  Move {gb(space.duplicate_bytes + space.installer_bytes)} to the Trash
+                </button>
+              )}
+              {space.large_files.length > 0 && (
+                <>
+                  <h3>Biggest files</h3>
+                  <ul className="facts">
+                    {space.large_files.slice(0, 5).map((f) => (
+                      <li key={f.path}>
+                        {fileName(f.path)}: {gb(f.size)}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </div>
+          )}
+
+          {problems && problems.length > 0 && (
+            <div className="card">
+              <h2>Problems Pip found</h2>
+              <ul className="list">
+                {problems.map((p) => (
+                  <li key={p.id}>
+                    <div>
+                      <strong>{p.title}</strong>
+                      <span>{p.why}</span>
+                    </div>
+                    {p.fix && (
+                      <button type="button" onClick={() => fix(p)}>
+                        {p.fix === "free_space" ? "Show me" : "Fix it"}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 

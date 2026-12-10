@@ -49,3 +49,57 @@ export async function systemStatus(): Promise<Status> {
     health_score: 72,
   };
 }
+
+export type FileItem = { path: string; size: number };
+export type StorageReport = {
+  duplicates: { keep: string; extra: FileItem[] }[];
+  old_installers: FileItem[];
+  large_files: FileItem[];
+  duplicate_bytes: number;
+  installer_bytes: number;
+};
+export type Fix = "free_space" | "clear_old_temp";
+export type Problem = { id: string; title: string; why: string; fix: Fix | null };
+export type ScanResult =
+  | { result: "clean"; engine: string; files: number }
+  | { result: "threats"; engine: string; found: string[] }
+  | { result: "no_engine"; hint: string }
+  | { result: "failed"; engine: string; message: string };
+
+export async function storageReport(): Promise<StorageReport> {
+  if (inTauri) return invoke("storage_report");
+  const gb = 1024 ** 3;
+  return {
+    duplicates: [{ keep: "/Pictures/beach.jpg", extra: [{ path: "/Downloads/beach (1).jpg", size: 0.004 * gb }] }],
+    old_installers: [{ path: "/Downloads/Zoom_setup.exe", size: 0.09 * gb }],
+    large_files: [{ path: "/Videos/old-backup.zip", size: 6.2 * gb }],
+    duplicate_bytes: 0.004 * gb,
+    installer_bytes: 0.09 * gb,
+  };
+}
+
+export async function trashFiles(paths: string[]): Promise<number> {
+  return inTauri ? invoke("trash_files", { paths }) : 0;
+}
+
+export async function findProblems(): Promise<Problem[]> {
+  if (inTauri) return invoke("find_problems");
+  return [{ id: "temp-large", title: "Lots of old temporary files", why: "Temporary files are taking 2.4 GB. Apps leave these behind.", fix: "clear_old_temp" }];
+}
+
+export async function applyFix(fix: Fix): Promise<number> {
+  return inTauri ? invoke("apply_fix", { fix }) : 2.4 * 1024 ** 3;
+}
+
+export async function scanForViruses(): Promise<ScanResult> {
+  return inTauri ? invoke("scan_for_viruses") : { result: "clean", engine: "Microsoft Defender", files: 12 };
+}
+
+export function gb(bytes: number): string {
+  const g = bytes / 1024 ** 3;
+  return g >= 1 ? `${g.toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
+}
+
+export function fileName(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}

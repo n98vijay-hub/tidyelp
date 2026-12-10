@@ -51,3 +51,5 @@ button, input, select { font: inherit; }
 .chat input { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 12px; border: 2px solid var(--line); }
 .chat button { padding: 10px 16px; border-radius: 12px; border: 0; background: var(--accent); color: #fff; font-weight: 700; cursor: pointer; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.card h3 { margin: 14px 0 4px; font-size: 15px; }
+.card button.primary { margin-top: 12px; min-height: 44px; padding: 0 16px; border-radius: 12px; border: 0; background: var(--teal); color: #fff; font-weight: 700; cursor: pointer; }
