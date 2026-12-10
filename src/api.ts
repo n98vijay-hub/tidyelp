@@ -354,3 +354,31 @@ export type PipContext = { lines: string[] };
 export async function pipContext(): Promise<PipContext> {
   return inTauri ? invoke("pip_context") : { lines: ["3 files in Downloads to sort."] };
 }
+
+/** The desktop Pip window's options. Off unless the user turns it on. */
+export type PipWindow = { enabled: boolean; on_top: boolean; quiet: boolean; hidden_until: number };
+
+export async function getPipWindow(): Promise<PipWindow | null> {
+  return inTauri ? invoke("get_pip_window") : null;
+}
+
+export async function setPipWindow(p: Omit<PipWindow, "hidden_until">): Promise<PipWindow> {
+  return invoke("set_pip_window", { enabled: p.enabled, onTop: p.on_top, quiet: p.quiet });
+}
+
+export async function pipOpenMain(): Promise<void> {
+  if (inTauri) await invoke("pip_open_main");
+}
+
+export async function pipHideForHour(): Promise<void> {
+  if (inTauri) await invoke("pip_hide_for_hour");
+}
+
+export async function showPipNow(): Promise<void> {
+  if (inTauri) await invoke("show_pip_now");
+}
+
+export async function onPipWindowChanged(cb: (p: PipWindow) => void): Promise<() => void> {
+  if (!inTauri) return () => {};
+  return listen<PipWindow>("pip://window", (e) => cb(e.payload));
+}

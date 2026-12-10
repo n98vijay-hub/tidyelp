@@ -5,7 +5,7 @@ import {
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
-  PlanView, makePlan, runPlan, undoPlan, cancelPlan, pipContext,
+  PlanView, makePlan, runPlan, undoPlan, cancelPlan, pipContext, PipWindow, getPipWindow, setPipWindow, onPipWindowChanged, showPipNow,
 } from "./api";
 import { allSteps } from "./plan";
 import { PlanAsk, PlanPanel } from "./planPanel";
@@ -13,7 +13,7 @@ import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./bra
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { DownloadsPanel, RulesPanel } from "./filing";
-import { BackgroundPanel, StorageHistoryPanel } from "./settings";
+import { BackgroundPanel, DesktopPipPanel, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import { calmer, direct, initialDirector, loadPipSettings, PipSettings, savePipSettings, tick } from "./pip/director";
@@ -63,6 +63,7 @@ export default function App() {
   const [care, setCare] = useState<CareReport | null>(null);
   const loadCare = () => careReport().then(setCare).catch(() => {});
   const [autostart, setAutostartState] = useState<boolean | null>(null);
+  const [pipWin, setPipWin] = useState<PipWindow | null>(null);
   const [plan, setPlan] = useState<PlanView | null>(null);
   const [chosenSteps, setChosenSteps] = useState<Set<number>>(new Set());
   const [lastPlanBatch, setLastPlanBatch] = useState<number | null>(null);
@@ -133,15 +134,19 @@ export default function App() {
     diskHistory().then(setDiskDays).catch(() => {});
     loadCare();
     getAutostart().then(setAutostartState).catch(() => setAutostartState(null));
+    getPipWindow().then(setPipWin).catch(() => {});
+    let stopPip: (() => void) | undefined;
     let stop: (() => void) | undefined;
     let gone = false;
     onDownloadsChanged((n) => {
       if (showingDownloads.current) scanDownloads().then(setSuggestions).catch(() => {});
       else say(`I noticed ${n === 1 ? "a new download" : `${n} new downloads`}. Tap "Tidy my downloads" to see where they'd go.`);
     }).then((f) => (gone ? f() : (stop = f)));
+    onPipWindowChanged(setPipWin).then((f) => (gone ? f() : (stopPip = f)));
     return () => {
       gone = true;
       stop?.();
+      stopPip?.();
     };
   }, []);
 
@@ -651,6 +656,14 @@ export default function App() {
           )}
 
           {digest && <BackgroundPanel settings={digest} onChange={changeBackground} autostart={autostart} onAutostart={changeAutostart} />}
+
+          {pipWin && (
+            <DesktopPipPanel
+              value={pipWin}
+              onChange={(p) => setPipWindow(p).then(setPipWin).catch((e) => say(String(e)))}
+              onShowNow={() => showPipNow().catch((e) => say(String(e)))}
+            />
+          )}
 
           <StorageHistoryPanel days={diskDays} />
           <CarePanel report={care} onRefresh={loadCare} />

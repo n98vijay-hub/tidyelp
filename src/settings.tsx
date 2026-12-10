@@ -1,4 +1,4 @@
-import { DigestSettings, DiskDay } from "./api";
+import { DigestSettings, DiskDay, PipWindow } from "./api";
 import { seriesByDisk, sparkline, trendText } from "./insights";
 
 export function BackgroundPanel(props: {
@@ -50,6 +50,41 @@ export function StorageHistoryPanel(props: { days: DiskDay[] }) {
           </span>
         </div>
       ))}
+    </div>
+  );
+}
+
+/** The desktop Pip: off by default. It can't touch files; approvals stay in this window. */
+export function DesktopPipPanel(props: { value: PipWindow; onChange: (p: PipWindow) => void; onShowNow: () => void }) {
+  const p = props.value;
+  const hidden = p.enabled && p.hidden_until * 1000 > Date.now();
+  return (
+    <div className="card">
+      <h2>Pip on your desktop</h2>
+      <label className="row">
+        <input type="checkbox" checked={p.enabled} onChange={(e) => props.onChange({ ...p, enabled: e.target.checked })} />
+        <span className="grow">Show a small Pip on my desktop. Pip shows what Tidyelp is doing; anything that changes files still asks you here.</span>
+      </label>
+      {p.enabled && (
+        <>
+          <label className="row">
+            <input type="checkbox" checked={p.on_top} onChange={(e) => props.onChange({ ...p, on_top: e.target.checked })} />
+            <span className="grow">Keep Pip above other windows</span>
+          </label>
+          <label className="row">
+            <input type="checkbox" checked={p.quiet} onChange={(e) => props.onChange({ ...p, quiet: e.target.checked })} />
+            <span className="grow">Quiet: no speech bubbles</span>
+          </label>
+          {hidden && (
+            <p className="hint">
+              Pip is hidden until {new Date(p.hidden_until * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.{" "}
+              <button type="button" className="link" onClick={props.onShowNow}>
+                Show Pip now
+              </button>
+            </p>
+          )}
+        </>
+      )}
     </div>
   );
 }
