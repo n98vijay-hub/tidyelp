@@ -32,3 +32,11 @@ a { color: #0e7c70; }
 .price ul { padding-left: 20px; line-height: 1.9; margin: 0; }
 .foot { padding: 32px 0 48px; color: #5e5a70; font-size: 14px; }
 @media (max-width: 600px) { .band { padding: 28px; } }
+#join { margin-top: 32px; max-width: 520px; }
+.signup label { display: block; font-weight: 800; font-size: 22px; margin-bottom: 10px; }
+.signup div { display: flex; gap: 10px; flex-wrap: wrap; }
+.signup input[type="email"] { flex: 1 1 240px; min-height: 48px; padding: 0 14px; border-radius: 14px; border: 2px solid #e6d3b5; font: inherit; }
+.signup .btn { cursor: pointer; font: inherit; font-weight: 700; }
+.trap { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
+.err { color: #9a3412; font-weight: 600; margin: 10px 0 0; }
+.joined { font-size: 20px; font-weight: 700; color: #0e7c70; }
