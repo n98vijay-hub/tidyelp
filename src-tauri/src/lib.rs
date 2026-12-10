@@ -13,9 +13,56 @@ use tidyelp_core::db::{Db, DiskDay, Entry, Fact};
 use tidyelp_core::rules::{self, Match, Rule};
 use tidyelp_core::planner::{self, Plan, PlanInput};
 use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
+use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, TaskHub, TaskId, TaskKind, TaskMessage};
 use tidyelp_core::{antivirus, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+// ---- Pip's task events ----
+
+/// Sends task events to the window as `pip://task`. Pip's body reacts only to these.
+struct WindowSink(tauri::AppHandle);
+
+impl EventSink for WindowSink {
+    fn send(&self, message: &TaskMessage) {
+        let _ = self.0.emit("pip://task", message);
+    }
+}
+
+/// Task states and approvals, plus which task made each journal batch (for undo).
+struct Tasks {
+    hub: TaskHub<WindowSink>,
+    by_batch: std::collections::HashMap<i64, TaskId>,
+}
+
+struct TaskState(Mutex<Tasks>);
+
+fn tasks<'a>(state: &'a tauri::State<'_, TaskState>) -> Result<MutexGuard<'a, Tasks>, String> {
+    state.0.lock().map_err(|_| "Pip's task list is busy after an error. Restart Tidyelp.".to_string())
+}
+
+fn file_name_of(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Folder a filed file landed in, as the user would name it.
+fn folder_of(p: &std::path::Path) -> String {
+    p.parent().map(file_name_of).unwrap_or_default()
+}
+
+/// Opens a task for work the user just approved with a click in the window,
+/// and returns it ready for progress. The click is the approval; the hub
+/// still binds it to exactly these steps.
+fn approved_task(t: &mut Tasks, kind: TaskKind, summary: &str, steps: Vec<StepRef>) -> Result<TaskId, String> {
+    let task = t.hub.discover(kind, Source::User);
+    t.hub.understood(task, summary)?;
+    t.hub.planned(task, steps.clone())?;
+    let ids: Vec<i64> = steps.iter().map(|s| s.item).collect();
+    let approval = t.hub.request_approval(task, steps)?;
+    t.hub.grant(approval, &ids)?;
+    t.hub.started(task)?;
+    Ok(task)
+}
 
 /// The local database. Every command that reads or changes it locks it briefly.
 struct Store(Mutex<Db>);
@@ -81,8 +128,30 @@ fn scan_downloads(state: tauri::State<Store>) -> Result<Vec<actions::OrganizeIte
 /// Files one item the user approved, by the ID the scan gave it. `folder`
 /// is a folder inside Documents the user picked instead of Pip's suggestion.
 #[tauri::command(async)]
-fn file_item(id: i64, folder: Option<String>, state: tauri::State<Store>) -> Result<actions::Done, String> {
-    actions::file_item(&*db(&state)?, id, folder.as_deref(), &downloads_dir()?, &filing_roots()?)
+fn file_item(
+    id: i64,
+    folder: Option<String>,
+    state: tauri::State<Store>,
+    task_state: tauri::State<TaskState>,
+) -> Result<actions::Done, String> {
+    let store = db(&state)?;
+    let name = actions::organize_path(&store, id).map(|p| file_name_of(&p)).unwrap_or_default();
+    let mut t = tasks(&task_state)?;
+    let task = approved_task(&mut t, TaskKind::FileDownloads, "File one download", vec![StepRef { item: id, name }]).ok();
+    let result = actions::file_item(&store, id, folder.as_deref(), &downloads_dir()?, &filing_roots()?);
+    if let Some(task) = task {
+        let outcome = match &result {
+            Ok(done) => StepOutcome::Moved {
+                item: id,
+                journal_entry: done.entry_id,
+                to_folder: done.to.as_deref().map(folder_of).unwrap_or_default(),
+            },
+            Err(why) => StepOutcome::Failed { item: id, reason: why.clone() },
+        };
+        let _ = t.hub.progress(task, outcome);
+        let _ = t.hub.finish(task, None);
+    }
+    result
 }
 
 /// Checks one download with the computer's antivirus, by scan ID.
@@ -97,8 +166,15 @@ fn scan_download(id: i64, state: tauri::State<Store>) -> Result<antivirus::ScanR
 
 // ---- Action Planner ----
 
-/// The plan the user is looking at. Only its steps can be run, by item ID.
-struct PlanState(Mutex<Option<Plan>>);
+/// The plan the user is looking at, and the approval Pip asked for. Only its
+/// steps can be run, by item ID.
+struct PendingPlan {
+    plan: Plan,
+    task: Option<TaskId>,
+    approval: Option<ApprovalId>,
+}
+
+struct PlanState(Mutex<Option<PendingPlan>>);
 
 #[derive(Serialize)]
 struct PlanView {
@@ -133,7 +209,16 @@ fn make_plan(
     use_ai: bool,
     state: tauri::State<Store>,
     plans: tauri::State<PlanState>,
+    task_state: tauri::State<TaskState>,
 ) -> Result<PlanView, String> {
+    // A new plan replaces the one on screen: its approval can't be used any more.
+    let old = plans.0.lock().map_err(|e| e.to_string())?.take();
+    let mut t = tasks(&task_state)?;
+    if let Some(task) = old.and_then(|p| p.task) {
+        let _ = t.hub.cancel(task);
+    }
+    let task = t.hub.discover(TaskKind::RunPlan, Source::User);
+    drop(t);
     let rules = db(&state)?.rules().map_err(|e| e.to_string())?;
     let found = organizer::scan(&downloads_dir()?, &rules).map_err(|e| e.to_string())?;
     let items = actions::register_organize(&*db(&state)?, &found, &filing_roots()?)?;
@@ -149,7 +234,18 @@ fn make_plan(
             None => (planner::from_rules(&inputs), Some("Pip's AI didn't give a usable plan, so this one uses Pip's suggestions.".into())),
         }
     };
-    *plans.0.lock().map_err(|e| e.to_string())? = Some(plan.clone());
+    let steps: Vec<StepRef> = plan.steps.iter().map(|s| StepRef { item: s.item_id, name: s.file_name.clone() }).collect();
+    let mut t = tasks(&task_state)?;
+    let _ = t.hub.understood(task, &plan.summary);
+    let _ = t.hub.planned(task, steps.clone());
+    let approval = if steps.is_empty() {
+        let _ = t.hub.cancel(task);
+        None
+    } else {
+        t.hub.request_approval(task, steps).ok()
+    };
+    drop(t);
+    *plans.0.lock().map_err(|e| e.to_string())? = Some(PendingPlan { plan: plan.clone(), task: Some(task), approval });
     Ok(PlanView { plan, items, note })
 }
 
@@ -164,26 +260,73 @@ struct PlanRun {
 /// Runs the steps the user kept, by item ID, from the plan they previewed.
 /// Each step is checked and journaled like a single filing.
 #[tauri::command(async)]
-fn run_plan(item_ids: Vec<i64>, state: tauri::State<Store>, plans: tauri::State<PlanState>) -> Result<PlanRun, String> {
-    let plan = plans.0.lock().map_err(|e| e.to_string())?.take().ok_or("That plan is gone. Make a new one.")?;
-    let chosen: std::collections::HashSet<i64> = item_ids.into_iter().collect();
-    let (downloads, roots) = (downloads_dir()?, filing_roots()?);
+fn run_plan(
+    item_ids: Vec<i64>,
+    state: tauri::State<Store>,
+    plans: tauri::State<PlanState>,
+    task_state: tauri::State<TaskState>,
+) -> Result<PlanRun, String> {
+    let pending = plans.0.lock().map_err(|e| e.to_string())?.take().ok_or("That plan is gone. Make a new one.")?;
+    let chosen: std::collections::HashSet<i64> = item_ids.iter().copied().collect();
+    // Lock order everywhere: database first, then tasks.
     let store = db(&state)?;
+    let mut t = tasks(&task_state)?;
+    // The approval must cover every step asked for; anything else is refused before a file moves.
+    let task = match (pending.task, pending.approval) {
+        (Some(task), Some(approval)) => {
+            t.hub.grant(approval, &item_ids)?;
+            let _ = t.hub.started(task);
+            Some(task)
+        }
+        _ => None,
+    };
+    let (downloads, roots) = (downloads_dir()?, filing_roots()?);
     let batch = store.new_batch().map_err(|e| e.to_string())?;
     let mut out = PlanRun { batch, filed: 0, failed: Vec::new() };
-    for step in plan.steps.iter().filter(|s| chosen.contains(&s.item_id)) {
-        match actions::file_item_in(&store, step.item_id, Some(&step.folder), Some(batch), false, &downloads, &roots) {
-            Ok(_) => out.filed += 1,
-            Err(why) => out.failed.push((step.file_name.clone(), why)),
+    for step in pending.plan.steps.iter().filter(|s| chosen.contains(&s.item_id)) {
+        let outcome = match actions::file_item_in(&store, step.item_id, Some(&step.folder), Some(batch), false, &downloads, &roots) {
+            Ok(done) => {
+                out.filed += 1;
+                StepOutcome::Moved {
+                    item: step.item_id,
+                    journal_entry: done.entry_id,
+                    to_folder: done.to.as_deref().map(folder_of).unwrap_or_default(),
+                }
+            }
+            Err(why) => {
+                out.failed.push((step.file_name.clone(), why.clone()));
+                StepOutcome::Failed { item: step.item_id, reason: why }
+            }
+        };
+        if let Some(task) = task {
+            let _ = t.hub.progress(task, outcome);
         }
+    }
+    if let Some(task) = task {
+        let _ = t.hub.finish(task, Some(batch));
+        t.by_batch.insert(batch, task);
     }
     Ok(out)
 }
 
 /// Puts back everything a plan moved.
 #[tauri::command(async)]
-fn undo_plan(batch: i64, state: tauri::State<Store>) -> Result<actions::BatchUndone, String> {
-    actions::undo_batch(&*db(&state)?, batch, &undo_roots())
+fn undo_plan(batch: i64, state: tauri::State<Store>, task_state: tauri::State<TaskState>) -> Result<actions::BatchUndone, String> {
+    let store = db(&state)?;
+    let mut t = tasks(&task_state)?;
+    let task = t.by_batch.remove(&batch).filter(|task| t.hub.undo_started(*task, batch).is_ok());
+    let result = actions::undo_batch(&store, batch, &undo_roots());
+    if let Some(task) = task {
+        match &result {
+            Ok(r) => {
+                let _ = t.hub.undo_succeeded(task, r.undone as u32, r.failed.len() as u32);
+            }
+            Err(why) => {
+                let _ = t.hub.fail(task, why);
+            }
+        }
+    }
+    result
 }
 
 // ---- What Pip can say about this computer ----
@@ -300,8 +443,34 @@ fn storage_report(state: tauri::State<Store>) -> Result<actions::SpaceView, Stri
 
 /// Sends the items the user ticked to the Trash, by ID. Each is re-checked first.
 #[tauri::command(async)]
-fn trash_items(ids: Vec<i64>, state: tauri::State<Store>) -> Result<actions::TrashOutcome, String> {
-    actions::trash_items(&*db(&state)?, &ids, &user_folders())
+fn trash_items(ids: Vec<i64>, state: tauri::State<Store>, task_state: tauri::State<TaskState>) -> Result<actions::TrashOutcome, String> {
+    let store = db(&state)?;
+    let mut t = tasks(&task_state)?;
+    let mut unique = ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    let steps: Vec<StepRef> = unique.iter().map(|&item| StepRef { item, name: String::new() }).collect();
+    let task = if steps.is_empty() { None } else { approved_task(&mut t, TaskKind::FreeSpace, "Move what you picked to the Trash", steps).ok() };
+    let result = actions::trash_items_reporting(&store, &ids, &user_folders(), &mut |step| {
+        let Some(task) = task else { return };
+        let outcome = match step {
+            actions::TrashStep::Trashed { item, journal_entry } => StepOutcome::Trashed { item, journal_entry },
+            actions::TrashStep::Skipped { item, reason } => StepOutcome::Skipped { item, reason },
+        };
+        let _ = t.hub.progress(task, outcome);
+    });
+    if let Some(task) = task {
+        match &result {
+            Ok(out) => {
+                let _ = t.hub.finish(task, Some(out.batch));
+                t.by_batch.insert(out.batch, task);
+            }
+            Err(why) => {
+                let _ = t.hub.fail(task, why);
+            }
+        }
+    }
+    result
 }
 
 // ---- Fix problems ----
@@ -847,6 +1016,10 @@ pub fn run() {
             app.manage(Store(Mutex::new(store)));
             app.manage(DigestSettings(Mutex::new(settings)));
             app.manage(PlanState(Mutex::new(None)));
+            app.manage(TaskState(Mutex::new(Tasks {
+                hub: TaskHub::new(WindowSink(handle.clone())),
+                by_batch: std::collections::HashMap::new(),
+            })));
             app.manage(GrowthState(Mutex::new(care::Growth::default())));
             // Some Linux desktops have no tray; then closing the window quits as before.
             if let Err(e) = build_tray(app) {

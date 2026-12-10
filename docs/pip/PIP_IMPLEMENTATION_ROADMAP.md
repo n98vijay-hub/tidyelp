@@ -29,6 +29,8 @@ Plan reviewed and approved by vijay on 10 December 2026.
 
 ### M2. Task events and verification in Rust (the foundation)
 
+Status: engine part merged (PR 13). App part: filing, plan runs, cleanup and plan undo send `pip://task` events (PR for this change). `apply_fix` (temp-file cleanup) does not send events yet: its files have no scan IDs.
+
 Done first because every visible feature depends on it.
 
 - Create `core/src/tasks.rs`: `TaskId`, `TaskState`, `TaskEvent`, pure `next()` transition function, `EventSink` trait, approval IDs bound to step lists.
