@@ -1,7 +1,8 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   applyFix, applySuggestion, fileName, findProblems, gb, Problem, scanDownloads, scanForViruses, Status, StorageReport,
-  storageReport, Suggestion, systemStatus, trashFiles, undoLast,
+  storageReport, Suggestion, systemStatus, trashFiles, undoLast, DigestSettings, getDigestSettings, setDigestSettings,
+  sendDigestNow,
 } from "./api";
 import { Job, loadMemory, Memory, saveMemory, understand } from "./brain";
 import { Mood, PipStage, Quality } from "./pip/Pip";
@@ -33,7 +34,18 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const happyTimer = useRef<number | undefined>(undefined);
 
+  const [digest, setDigest] = useState<DigestSettings | null>(null);
+
   useEffect(() => saveMemory(memory), [memory]);
+  useEffect(() => {
+    getDigestSettings().then(setDigest).catch(() => setDigest(null));
+  }, []);
+  // Keep the name Pip uses in the morning update in step with what Pip learned.
+  useEffect(() => {
+    if (digest && memory.name && digest.name !== memory.name) {
+      setDigestSettings(digest.enabled, digest.time, memory.name).then(setDigest).catch(() => {});
+    }
+  }, [memory.name, digest]);
   useEffect(() => () => window.clearTimeout(happyTimer.current), []);
 
   function say(text: string, next: Mood = "talk") {
@@ -137,6 +149,23 @@ export default function App() {
       say(`Fixed! I moved ${gb(freed)} of old temporary files to the Trash.`, "happy");
     } catch (e) {
       say(`That fix didn't work: ${String(e)}`);
+    }
+  }
+
+  async function updateDigest(enabled: boolean, time: string) {
+    try {
+      setDigest(await setDigestSettings(enabled, time, memory.name));
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function previewDigest() {
+    try {
+      const d = await sendDigestNow();
+      say(`Sent! It says: "${d.title}. ${d.body}"`, "happy");
+    } catch (e) {
+      say(`I couldn't send it: ${String(e)}`);
     }
   }
 
@@ -302,6 +331,23 @@ export default function App() {
               <button type="submit">Send</button>
             </form>
           </div>
+
+          {digest && (
+            <div className="card">
+              <h2>Morning update</h2>
+              <label className="row">
+                <input type="checkbox" checked={digest.enabled} onChange={(e) => updateDigest(e.target.checked, digest.time)} />
+                Send me a summary every morning
+              </label>
+              <label className="row">
+                At
+                <input type="time" value={digest.time} onChange={(e) => e.target.value && updateDigest(digest.enabled, e.target.value)} />
+              </label>
+              <button type="button" className="link" onClick={previewDigest}>
+                Send me one now
+              </button>
+            </div>
+          )}
 
           {memory.facts.length > 0 && (
             <div className="card">

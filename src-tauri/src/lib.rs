@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tidyelp_core::organizer::{self, MoveRecord, Suggestion};
-use tidyelp_core::{antivirus, problems, storage, system};
+use tauri::Manager;
+use tauri_plugin_notification::NotificationExt;
+use tidyelp_core::{antivirus, digest, problems, storage, system};
 
 /// Moves made this session, newest last, so any can be undone.
 #[derive(Default)]
@@ -110,11 +112,115 @@ fn scan_for_viruses() -> Result<antivirus::ScanResult, String> {
     Ok(antivirus::scan(&recent))
 }
 
+// ---- Morning update ----
+
+/// Digest settings live in the app's config folder as settings.json.
+struct DigestSettings(Mutex<digest::Settings>);
+
+fn settings_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("settings.json"))
+}
+
+fn load_settings(app: &tauri::AppHandle) -> digest::Settings {
+    settings_path(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(app: &tauri::AppHandle, s: &digest::Settings) -> Result<(), String> {
+    let p = settings_path(app).ok_or("No config folder")?;
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(p, serde_json::to_string_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn build_digest(name: Option<&str>) -> Result<digest::Digest, String> {
+    let status = system::status()?;
+    let (_, temp_bytes) = problems::old_temp_files(&std::env::temp_dir(), 7 * DAY);
+    let found = problems::find(&status, temp_bytes);
+    let waiting = downloads_dir().ok().and_then(|d| organizer::scan(&d).ok()).map_or(0, |v| v.len());
+    Ok(digest::compose(name, &status, &found, waiting))
+}
+
+fn notify(app: &tauri::AppHandle, d: &digest::Digest) -> Result<(), String> {
+    app.notification().builder().title(&d.title).body(&d.body).show().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_digest_settings(state: tauri::State<DigestSettings>) -> Result<digest::Settings, String> {
+    Ok(state.0.lock().map_err(|e| e.to_string())?.clone())
+}
+
+#[tauri::command]
+fn set_digest_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<DigestSettings>,
+    enabled: bool,
+    time: String,
+    name: Option<String>,
+) -> Result<digest::Settings, String> {
+    if digest::parse_time(&time).is_none() {
+        return Err("Use a time like 08:00".into());
+    }
+    let mut s = state.0.lock().map_err(|e| e.to_string())?;
+    s.enabled = enabled;
+    s.time = time;
+    s.name = name;
+    save_settings(&app, &s)?;
+    Ok(s.clone())
+}
+
+/// Sends the morning update right now, so the user can see what it looks like.
+#[tauri::command(async)]
+fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
+    let name = app.state::<DigestSettings>().0.lock().map_err(|e| e.to_string())?.name.clone();
+    let d = build_digest(name.as_deref())?;
+    notify(&app, &d)?;
+    Ok(d)
+}
+
+/// Checks once a minute whether the morning update is due.
+fn start_digest_timer(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        let now = chrono::Local::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
+            + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
+        let due = app
+            .state::<DigestSettings>()
+            .0
+            .lock()
+            .map(|s| digest::due(&s, &today, minutes).then(|| s.name.clone()))
+            .ok()
+            .flatten();
+        if let Some(name) = due {
+            if let Ok(d) = build_digest(name.as_deref()) {
+                if notify(&app, &d).is_ok() {
+                    if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
+                        s.last_sent = Some(today);
+                        let _ = save_settings(&app, &s);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(UndoLog::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            app.manage(DigestSettings(Mutex::new(load_settings(&handle))));
+            start_digest_timer(handle);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             system_status,
             scan_downloads,
@@ -124,7 +230,10 @@ pub fn run() {
             trash_files,
             find_problems,
             apply_fix,
-            scan_for_viruses
+            scan_for_viruses,
+            get_digest_settings,
+            set_digest_settings,
+            send_digest_now
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

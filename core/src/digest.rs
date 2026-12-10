@@ -1,0 +1,117 @@
+//! Pip's morning update: a short summary sent as a desktop notification.
+
+use crate::problems::Problem;
+use crate::system::Status;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Digest {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    pub enabled: bool,
+    /// Local time as "HH:MM", 24-hour.
+    pub time: String,
+    /// The local date ("YYYY-MM-DD") of the last update sent, so it goes once a day.
+    #[serde(default)]
+    pub last_sent: Option<String>,
+    /// What the user likes to be called, as Pip learned it.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { enabled: true, time: "08:00".into(), last_sent: None, name: None }
+    }
+}
+
+/// Parses "HH:MM" into minutes after midnight.
+pub fn parse_time(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// True when the update should go out now: enabled, the time has passed today,
+/// and none was sent today. If the computer was off at 8:00, it goes when it wakes.
+pub fn due(settings: &Settings, today: &str, now_minutes: u32) -> bool {
+    let Some(at) = parse_time(&settings.time) else { return false };
+    settings.enabled && now_minutes >= at && settings.last_sent.as_deref() != Some(today)
+}
+
+pub fn compose(name: Option<&str>, status: &Status, problems: &[Problem], files_waiting: usize) -> Digest {
+    let hello = match name {
+        Some(n) if !n.is_empty() => format!("Good morning, {n}!"),
+        _ => "Good morning!".to_string(),
+    };
+    let mut lines = Vec::new();
+    if files_waiting > 0 {
+        lines.push(format!("{files_waiting} new file{} in Downloads to sort.", plural(files_waiting)));
+    }
+    if let Some(d) = status.disks.iter().min_by(|a, b| (a.free_gb / a.total_gb).total_cmp(&(b.free_gb / b.total_gb))) {
+        lines.push(format!("{} GB free on {}.", d.free_gb, if d.name.is_empty() { &d.mount } else { &d.name }));
+    }
+    match problems.len() {
+        0 => lines.push("No problems found.".into()),
+        n => lines.push(format!("{n} thing{} to look at: {}.", plural(n), problems[0].title.to_lowercase())),
+    }
+    Digest { title: format!("{hello} Health score {}", status.health_score), body: lines.join(" ") }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::DiskInfo;
+
+    fn status() -> Status {
+        Status {
+            disks: vec![
+                DiskInfo { name: "Main".into(), mount: "/".into(), total_gb: 500.0, free_gb: 40.0 },
+                DiskInfo { name: "Backup".into(), mount: "/b".into(), total_gb: 1000.0, free_gb: 900.0 },
+            ],
+            memory_used_pct: 50.0,
+            cpu_used_pct: 5.0,
+            top_apps: vec![],
+            health_score: 88,
+        }
+    }
+
+    #[test]
+    fn parses_times() {
+        assert_eq!(parse_time("08:00"), Some(480));
+        assert_eq!(parse_time("23:59"), Some(1439));
+        assert_eq!(parse_time("24:00"), None);
+        assert_eq!(parse_time("8"), None);
+    }
+
+    #[test]
+    fn sends_once_a_day_after_the_time() {
+        let mut s = Settings::default();
+        assert!(!due(&s, "2026-12-10", 479));
+        assert!(due(&s, "2026-12-10", 480));
+        assert!(due(&s, "2026-12-10", 900)); // computer was asleep at 8:00
+        s.last_sent = Some("2026-12-10".into());
+        assert!(!due(&s, "2026-12-10", 900));
+        assert!(due(&s, "2026-12-11", 481));
+        s.enabled = false;
+        assert!(!due(&s, "2026-12-11", 481));
+    }
+
+    #[test]
+    fn composes_a_short_update() {
+        let p = vec![Problem { id: "x".into(), title: "Memory is nearly full".into(), why: String::new(), fix: None }];
+        let d = compose(Some("Vijay"), &status(), &p, 3);
+        assert_eq!(d.title, "Good morning, Vijay! Health score 88");
+        assert_eq!(d.body, "3 new files in Downloads to sort. 40 GB free on Main. 1 thing to look at: memory is nearly full.");
+        let quiet = compose(None, &status(), &[], 0);
+        assert_eq!(quiet.body, "40 GB free on Main. No problems found.");
+    }
+}
