@@ -1,0 +1,6 @@
+//! Tidyelp's engine. Kept free of UI code so it can be tested on any machine
+//! and reused by the desktop app, a background service, or a CLI.
+
+pub mod organizer;
+pub mod sensitive;
+pub mod system;
