@@ -1062,6 +1062,7 @@ pub fn run() {
             } else if let Err(e) = pipwin::open(&handle) {
                 eprintln!("Couldn't show desktop Pip: {e}");
             }
+            pipwin::start_fullscreen_watch(handle.clone());
             start_digest_timer(handle.clone());
             start_growth_sampler(handle.clone());
             start_watcher(handle);
@@ -1111,7 +1112,8 @@ pub fn run() {
             pipwin::set_pip_window,
             pipwin::pip_open_main,
             pipwin::pip_hide_for_hour,
-            pipwin::show_pip_now
+            pipwin::show_pip_now,
+            pipwin::pip_move_aside
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

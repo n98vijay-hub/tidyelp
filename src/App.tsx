@@ -13,7 +13,7 @@ import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./bra
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { DownloadsPanel, RulesPanel } from "./filing";
-import { BackgroundPanel, DesktopPipPanel, StorageHistoryPanel } from "./settings";
+import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import { calmer, direct, initialDirector, loadPipSettings, PipSettings, savePipSettings, tick } from "./pip/director";
@@ -64,6 +64,7 @@ export default function App() {
   const loadCare = () => careReport().then(setCare).catch(() => {});
   const [autostart, setAutostartState] = useState<boolean | null>(null);
   const [pipWin, setPipWin] = useState<PipWindow | null>(null);
+  const [offerPip, setOfferPip] = useState(false);
   const [plan, setPlan] = useState<PlanView | null>(null);
   const [chosenSteps, setChosenSteps] = useState<Set<number>>(new Set());
   const [lastPlanBatch, setLastPlanBatch] = useState<number | null>(null);
@@ -134,7 +135,12 @@ export default function App() {
     diskHistory().then(setDiskDays).catch(() => {});
     loadCare();
     getAutostart().then(setAutostartState).catch(() => setAutostartState(null));
-    getPipWindow().then(setPipWin).catch(() => {});
+    getPipWindow()
+      .then((p) => {
+        setPipWin(p);
+        setOfferPip(shouldOfferDesktopPip(p));
+      })
+      .catch(() => {});
     let stopPip: (() => void) | undefined;
     let stop: (() => void) | undefined;
     let gone = false;
@@ -535,6 +541,14 @@ export default function App() {
         </section>
 
         <aside className="side">
+          {offerPip && pipWin && (
+            <DesktopPipOffer
+              onAnswer={(yes) => {
+                setOfferPip(false);
+                if (yes) setPipWindow({ ...pipWin, enabled: true }).then(setPipWin).catch((e) => say(String(e)));
+              }}
+            />
+          )}
           <div className="card">
             <h2>Ask Pip to</h2>
             <div className="jobs">

@@ -46,6 +46,7 @@ const COMMANDS: &[&str] = &[
     "pip_open_main",
     "pip_hide_for_hour",
     "show_pip_now",
+    "pip_move_aside",
 ];
 
 fn main() {

@@ -52,6 +52,7 @@
     "allow-set-pip-window",
     "allow-pip-open-main",
     "allow-pip-hide-for-hour",
-    "allow-show-pip-now"
+    "allow-show-pip-now",
+    "allow-pip-move-aside"
   ]
 }
