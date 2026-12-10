@@ -79,6 +79,18 @@ pub fn status() -> Result<Status, String> {
     Ok(Status { disks, memory_used_pct, cpu_used_pct, top_apps: apps, health_score })
 }
 
+/// Memory in MB for every running process, by process name. Used to spot
+/// apps whose memory keeps growing. Names only, no command lines.
+pub fn memory_by_app() -> Result<Vec<(String, u64)>, String> {
+    let mut sys = System::new().map_err(|e| e.to_string())?;
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    Ok(sys
+        .processes()
+        .values()
+        .map(|p| (p.name().to_string_lossy().into_owned(), p.memory() / (1024 * 1024)))
+        .collect())
+}
+
 /// File systems that are never the user's working storage: disk images,
 /// snap packages, RAM disks, CD/DVD images and other virtual mounts.
 const VIRTUAL_FS: &[&str] =

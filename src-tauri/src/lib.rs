@@ -12,6 +12,7 @@ use tidyelp_core::actions::{self, FilingRoots};
 use tidyelp_core::db::{Db, DiskDay, Entry, Fact};
 use tidyelp_core::rules::{self, Match, Rule};
 use tidyelp_core::planner::{self, Plan, PlanInput};
+use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
 use tidyelp_core::{antivirus, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -678,6 +679,68 @@ fn start_watcher(app: tauri::AppHandle) {
     });
 }
 
+/// Memory samples per app, kept only in memory and lost when Tidyelp quits.
+struct GrowthState(Mutex<care::Growth>);
+
+const GROWTH_EVERY_MIN: u64 = 10;
+
+/// Every 10 minutes, notes how much memory each app uses. Report only.
+fn start_growth_sampler(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        if let Ok(apps) = system::memory_by_app()
+            && let Ok(mut g) = app.state::<GrowthState>().0.lock()
+        {
+            g.sample(&apps);
+        }
+        std::thread::sleep(Duration::from_secs(GROWTH_EVERY_MIN * 60));
+    });
+}
+
+#[derive(Serialize)]
+struct CareReport {
+    forecast: Option<Forecast>,
+    /// Readings so far, so the interface can say how long until a forecast.
+    disk_days: usize,
+    growing: Vec<Growing>,
+    startup: Vec<StartupItem>,
+    crashes: Vec<CrashCount>,
+    crashes_supported: bool,
+    startup_settings: bool,
+}
+
+/// Read-only look ahead: storage forecast, growing apps, login items, crashes.
+#[tauri::command]
+fn care_report(store: tauri::State<Store>, growth: tauri::State<GrowthState>) -> Result<CareReport, String> {
+    let days = db(&store)?.disk_history(30).map_err(|e| e.to_string())?;
+    let mut distinct: Vec<&str> = days.iter().map(|d| d.day.as_str()).collect();
+    distinct.dedup();
+    let growing = growth.0.lock().map(|g| g.growing(GROWTH_EVERY_MIN)).unwrap_or_default();
+    Ok(CareReport {
+        forecast: care::forecast(&days),
+        disk_days: distinct.len(),
+        growing,
+        startup: care::startup_items(),
+        crashes: care::crashes(),
+        crashes_supported: care::CRASHES_SUPPORTED,
+        startup_settings: STARTUP_SETTINGS.is_some(),
+    })
+}
+
+/// The system page where people turn login items on or off. A fixed address
+/// per system; Tidyelp never changes login items itself.
+#[cfg(windows)]
+const STARTUP_SETTINGS: Option<&str> = Some("ms-settings:startupapps");
+#[cfg(target_os = "macos")]
+const STARTUP_SETTINGS: Option<&str> = Some("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
+#[cfg(not(any(windows, target_os = "macos")))]
+const STARTUP_SETTINGS: Option<&str> = None;
+
+#[tauri::command]
+fn open_startup_settings() -> Result<(), String> {
+    let url = STARTUP_SETTINGS.ok_or("Open your desktop's startup applications settings to change these.")?;
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -784,6 +847,7 @@ pub fn run() {
             app.manage(Store(Mutex::new(store)));
             app.manage(DigestSettings(Mutex::new(settings)));
             app.manage(PlanState(Mutex::new(None)));
+            app.manage(GrowthState(Mutex::new(care::Growth::default())));
             // Some Linux desktops have no tray; then closing the window quits as before.
             if let Err(e) = build_tray(app) {
                 eprintln!("No tray icon: {e}");
@@ -794,6 +858,7 @@ pub fn run() {
                 show_main(&handle);
             }
             start_digest_timer(handle.clone());
+            start_growth_sampler(handle.clone());
             start_watcher(handle);
             Ok(())
         })
@@ -811,6 +876,8 @@ pub fn run() {
             delete_rule,
             decline_rule,
             disk_history,
+            care_report,
+            open_startup_settings,
             set_background_settings,
             get_autostart,
             set_autostart,

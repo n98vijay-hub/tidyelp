@@ -4,7 +4,7 @@ import {
   storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
-  DiskDay, diskHistory, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
+  DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
   PlanView, makePlan, runPlan, undoPlan, pipContext,
 } from "./api";
 import { allSteps } from "./plan";
@@ -14,6 +14,7 @@ import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, StorageHistoryPanel } from "./settings";
+import { CarePanel } from "./carePanel";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import "./App.css";
 
@@ -49,6 +50,8 @@ export default function App() {
   const [rules, setRules] = useState<Rule[]>([]);
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [diskDays, setDiskDays] = useState<DiskDay[]>([]);
+  const [care, setCare] = useState<CareReport | null>(null);
+  const loadCare = () => careReport().then(setCare).catch(() => {});
   const [autostart, setAutostartState] = useState<boolean | null>(null);
   const [plan, setPlan] = useState<PlanView | null>(null);
   const [chosenSteps, setChosenSteps] = useState<Set<number>>(new Set());
@@ -60,6 +63,7 @@ export default function App() {
   useEffect(() => {
     listRules().then(setRules).catch(() => {});
     diskHistory().then(setDiskDays).catch(() => {});
+    loadCare();
     getAutostart().then(setAutostartState).catch(() => setAutostartState(null));
     let stop: (() => void) | undefined;
     let gone = false;
@@ -570,6 +574,7 @@ export default function App() {
           {digest && <BackgroundPanel settings={digest} onChange={changeBackground} autostart={autostart} onAutostart={changeAutostart} />}
 
           <StorageHistoryPanel days={diskDays} />
+          <CarePanel report={care} onRefresh={loadCare} />
 
           <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} />
 
