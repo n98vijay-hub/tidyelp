@@ -69,7 +69,7 @@ fn storage_report() -> Result<storage::Report, String> {
     Ok(storage::analyze(&user_folders(), downloads.as_deref(), 30 * DAY, 1024 * 1024 * 1024))
 }
 
-/// Sends files the user picked to the Trash. Returns bytes freed.
+/// Sends files the user picked to the Trash. Returns bytes moved (freed only once the Trash is emptied).
 #[tauri::command(async)]
 fn trash_files(paths: Vec<PathBuf>) -> Result<u64, String> {
     storage::move_to_trash(&paths, &user_folders())
@@ -82,7 +82,7 @@ fn find_problems() -> Result<Vec<problems::Problem>, String> {
     Ok(problems::find(&status, temp_bytes))
 }
 
-/// Applies a fix after the user said yes. Returns bytes freed, where that applies.
+/// Applies a fix after the user said yes. Returns bytes moved to the Trash, where that applies.
 #[tauri::command(async)]
 fn apply_fix(fix: problems::Fix) -> Result<u64, String> {
     match fix {
@@ -90,7 +90,7 @@ fn apply_fix(fix: problems::Fix) -> Result<u64, String> {
             let temp = std::env::temp_dir();
             let (files, _) = problems::old_temp_files(&temp, 7 * DAY);
             // Some temp files are in use; trash what can be moved and skip the rest.
-            Ok(files.iter().filter_map(|f| storage::move_to_trash(std::slice::from_ref(f), &[temp.clone()]).ok()).sum())
+            Ok(files.iter().filter_map(|f| storage::move_to_trash(std::slice::from_ref(f), std::slice::from_ref(&temp)).ok()).sum())
         }
         problems::Fix::FreeSpace => Err("Open Free up space to choose what to remove".into()),
     }
@@ -195,31 +195,39 @@ fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
     Ok(d)
 }
 
-/// Checks once a minute whether the morning update is due.
+/// Checks once a minute whether the morning update is due. After a failure
+/// (no notification permission, a scan error) it waits before trying again,
+/// instead of rebuilding the update every minute.
 fn start_digest_timer(app: tauri::AppHandle) {
-    std::thread::spawn(move || loop {
-        let now = chrono::Local::now();
-        let today = now.format("%Y-%m-%d").to_string();
-        let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
-            + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
-        let due = app
-            .state::<DigestSettings>()
-            .0
-            .lock()
-            .map(|s| digest::due(&s, &today, minutes).then(|| s.name.clone()))
-            .ok()
-            .flatten();
-        if let Some(name) = due {
-            if let Ok(d) = build_digest(name.as_deref()) {
-                if notify(&app, &d).is_ok() {
-                    if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
-                        s.last_sent = Some(today);
-                        let _ = save_settings(&app, &s);
+    std::thread::spawn(move || {
+        let mut last_failure: Option<digest::Failure> = None;
+        loop {
+            let now = chrono::Local::now();
+            let today = now.format("%Y-%m-%d").to_string();
+            let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
+                + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
+            let due = app
+                .state::<DigestSettings>()
+                .0
+                .lock()
+                .map(|s| digest::due(&s, &today, minutes).then(|| s.name.clone()))
+                .ok()
+                .flatten()
+                .filter(|_| digest::may_retry(last_failure.as_ref(), &today, minutes));
+            if let Some(name) = due {
+                match build_digest(name.as_deref()).and_then(|d| notify(&app, &d)) {
+                    Ok(()) => {
+                        last_failure = None;
+                        if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
+                            s.last_sent = Some(today);
+                            let _ = save_settings(&app, &s);
+                        }
                     }
+                    Err(_) => last_failure = Some((today, minutes)),
                 }
             }
+            std::thread::sleep(Duration::from_secs(60));
         }
-        std::thread::sleep(Duration::from_secs(60));
     });
 }
 

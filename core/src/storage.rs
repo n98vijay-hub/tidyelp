@@ -114,24 +114,25 @@ pub fn analyze(folders: &[PathBuf], downloads: Option<&Path>, installer_age: Dur
             report.large_files.push(FileItem { path: path.clone(), size: meta.len() });
         }
     }
-    report.large_files.sort_by(|a, b| b.size.cmp(&a.size));
+    report.large_files.sort_by_key(|f| std::cmp::Reverse(f.size));
     report.large_files.truncate(20);
     report
 }
 
 /// Sends files to the system Trash. Only paths inside one of `allowed_roots` are accepted.
+/// Returns the bytes moved. Disk space only comes back once the Trash is emptied.
 pub fn move_to_trash(paths: &[PathBuf], allowed_roots: &[PathBuf]) -> Result<u64, String> {
-    let mut freed = 0;
+    let mut moved = 0;
     for p in paths {
         let canon = p.canonicalize().map_err(|e| format!("{}: {e}", p.display()))?;
         let ok = allowed_roots.iter().filter_map(|r| r.canonicalize().ok()).any(|r| canon.starts_with(&r));
         if !ok {
             return Err(format!("{} is outside the folders Pip looks after", p.display()));
         }
-        freed += fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+        moved += fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
     }
     trash::delete_all(paths).map_err(|e| e.to_string())?;
-    Ok(freed)
+    Ok(moved)
 }
 
 #[cfg(test)]
@@ -186,7 +187,7 @@ mod tests {
         let inside = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let p = write(outside.path(), "x.txt", b"x");
-        let err = move_to_trash(&[p.clone()], &[inside.path().to_path_buf()]).unwrap_err();
+        let err = move_to_trash(std::slice::from_ref(&p), &[inside.path().to_path_buf()]).unwrap_err();
         assert!(err.contains("outside"));
         assert!(p.exists());
     }

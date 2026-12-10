@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "dev:site": "vite --config vite.site.config.ts",
-    "build:site": "tsc && vite build --config vite.site.config.ts"
+    "build:site": "tsc && vite build --config vite.site.config.ts",
+    "check:api": "tsc --ignoreConfig --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck --types node api/waitlist.ts"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.9",
@@ -31,5 +32,8 @@
     "@vitejs/plugin-react": "^6.0.2",
     "typescript": "~6.0.3",
     "vite": "^8.0.16"
+  },
+  "overrides": {
+    "zod": "^4.6.6"
   }
 }

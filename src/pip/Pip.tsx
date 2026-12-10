@@ -29,7 +29,9 @@ function useHasModel() {
 
 function ArtistPip({ mood }: { mood: Mood }) {
   const group = useRef<THREE.Group>(null);
-  const { scene, animations } = useGLTF(MODEL_URL);
+  // Draco and Meshopt decoders are off: they download code from a CDN, which the
+  // app's security policy blocks. Export pip.glb without that compression.
+  const { scene, animations } = useGLTF(MODEL_URL, false, false);
   const { actions } = useAnimations(animations, group);
   useEffect(() => {
     const clip = { idle: "Idle", work: "Work", happy: "Happy", talk: "Talk" }[mood];

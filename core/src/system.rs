@@ -38,7 +38,15 @@ pub fn status() -> Result<Status, String> {
     let disks: Vec<DiskInfo> = Disks::new_with_refreshed_list()
         .map_err(|e| e.to_string())?
         .iter()
-        .filter(|d| d.total_space() > 0)
+        .filter(|d| {
+            d.total_space() > 0
+                && counts_for_health(
+                    &d.mount_point().to_string_lossy(),
+                    &d.file_system().to_string_lossy(),
+                    d.is_read_only(),
+                    d.is_removable(),
+                )
+        })
         .map(|d| DiskInfo {
             name: d.name().to_string_lossy().into_owned(),
             mount: d.mount_point().to_string_lossy().into_owned(),
@@ -59,7 +67,7 @@ pub fn status() -> Result<Status, String> {
         .values()
         .map(|p| AppUsage { name: p.name().to_string_lossy().into_owned(), memory_mb: p.memory() / (1024 * 1024) })
         .collect();
-    apps.sort_by(|a, b| b.memory_mb.cmp(&a.memory_mb));
+    apps.sort_by_key(|a| std::cmp::Reverse(a.memory_mb));
     apps.truncate(5);
 
     let min_free_pct = disks
@@ -69,6 +77,26 @@ pub fn status() -> Result<Status, String> {
     let health_score = score(min_free_pct, memory_used_pct, cpu_used_pct as f64);
 
     Ok(Status { disks, memory_used_pct, cpu_used_pct, top_apps: apps, health_score })
+}
+
+/// File systems that are never the user's working storage: disk images,
+/// snap packages, RAM disks, CD/DVD images and other virtual mounts.
+const VIRTUAL_FS: &[&str] =
+    &["squashfs", "tmpfs", "devtmpfs", "ramfs", "overlay", "iso9660", "udf", "cd9660", "autofs", "efivarfs", "devfs", "nullfs"];
+
+/// True if a volume belongs in the health score and "almost full" checks.
+/// Read-only volumes (mounted .dmg installers, snaps) are always full by design,
+/// removable drives aren't part of the computer's health, and macOS system
+/// volumes share space with "/" so they would be counted twice.
+pub fn counts_for_health(mount: &str, file_system: &str, read_only: bool, removable: bool) -> bool {
+    if read_only || removable {
+        return false;
+    }
+    if VIRTUAL_FS.contains(&file_system.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    let skip_prefixes = ["/System/Volumes/", "/snap/", "/boot", "/private/var/vm", "/Library/Developer/CoreSimulator/"];
+    !skip_prefixes.iter().any(|p| mount.starts_with(p))
 }
 
 fn round1(x: f64) -> f64 {
@@ -85,7 +113,20 @@ pub fn score(min_free_pct: f64, mem_pct: f64, cpu_pct: f64) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use super::{counts_for_health, score};
+
+    #[test]
+    fn health_ignores_images_snaps_and_system_volumes() {
+        assert!(counts_for_health("/", "apfs", false, false));
+        assert!(counts_for_health("C:\\", "NTFS", false, false));
+        assert!(counts_for_health("/home", "ext4", false, false));
+        assert!(!counts_for_health("/Volumes/Zoom", "hfs", true, false), "mounted .dmg");
+        assert!(!counts_for_health("/snap/core22/1380", "squashfs", true, false));
+        assert!(!counts_for_health("/System/Volumes/VM", "apfs", false, false));
+        assert!(!counts_for_health("/boot/efi", "vfat", false, false));
+        assert!(!counts_for_health("/Volumes/USB", "exfat", false, true), "removable");
+        assert!(!counts_for_health("/run/user/1000", "tmpfs", false, false));
+    }
 
     #[test]
     fn healthy_machine_scores_100() {
