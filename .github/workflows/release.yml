@@ -1,0 +1,130 @@
+name: Release
+
+# Builds installers for Windows, Mac (Apple silicon and Intel) and Linux when a
+# version tag such as v0.2.0 is pushed, and attaches them to a DRAFT GitHub
+# release. Nothing is published until someone reviews the draft and clicks
+# Publish.
+#
+# Signing: when the Apple secrets below exist, Mac builds are signed and
+# notarized. Without them the installers are unsigned and Mac and Windows will
+# show a security warning. Windows signing is added once the signing account
+# exists.
+
+on:
+  push:
+    tags: ["v*"]
+  # A pull request that changes this workflow builds the installers as a test
+  # and keeps them as downloadable run artifacts. It creates no release.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  check-version:
+    name: Tag matches app version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare tag with tauri.conf.json, package.json and Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          pkg=$(node -p "require('./package.json').version")
+          crate=$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d'"' -f2)
+          echo "tag=$tag conf=$conf package=$pkg crate=$crate"
+          if [ "$tag" != "$conf" ] || [ "$tag" != "$pkg" ] || [ "$tag" != "$crate" ]; then
+            echo "::error::Tag v$tag does not match the version in the app files. Update all three first."
+            exit 1
+          fi
+
+  build:
+    name: Installers (${{ matrix.name }})
+    needs: check-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            args: ""
+          - name: Mac Apple silicon
+            os: macos-latest
+            args: "--target aarch64-apple-darwin"
+          - name: Mac Intel
+            os: macos-latest
+            args: "--target x86_64-apple-darwin"
+          - name: Linux
+            os: ubuntu-22.04
+            args: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux system packages for Tauri
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      # Same checks as CI, so a release can't ship untested code.
+      - run: npm test
+      - run: cargo test --manifest-path core/Cargo.toml
+      # Mac signing and notarization, only when all the Apple secrets exist.
+      # Setting them empty would make the build try to sign and fail.
+      - name: Use Apple signing if set up
+        if: runner.os == 'macOS'
+        env:
+          C: ${{ secrets.APPLE_CERTIFICATE }}
+          CP: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SI: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          AI: ${{ secrets.APPLE_ID }}
+          AP: ${{ secrets.APPLE_PASSWORD }}
+          AT: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          if [ -n "$C" ] && [ -n "$CP" ] && [ -n "$SI" ] && [ -n "$AI" ] && [ -n "$AP" ] && [ -n "$AT" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<EOF_CERT"; echo "$C"; echo "EOF_CERT"
+              echo "APPLE_CERTIFICATE_PASSWORD=$CP"
+              echo "APPLE_SIGNING_IDENTITY=$SI"
+              echo "APPLE_ID=$AI"
+              echo "APPLE_PASSWORD=$AP"
+              echo "APPLE_TEAM_ID=$AT"
+            } >> "$GITHUB_ENV"
+            echo "Mac build will be signed and notarized."
+          else
+            echo "::warning::Apple signing secrets are not set. This Mac build is unsigned."
+          fi
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Empty on pull requests, so the action only builds.
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: ${{ startsWith(github.ref, 'refs/tags/v') && format('Tidyelp {0}', github.ref_name) || '' }}
+          releaseBody: "Draft release. Review the installers before publishing."
+          releaseDraft: true
+          prerelease: true
+          args: ${{ matrix.args }}
+      - name: Keep test installers (pull requests only)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tidyelp-${{ matrix.name }}
+          path: |
+            src-tauri/target/release/bundle/
+            src-tauri/target/*/release/bundle/
+          retention-days: 7
+          if-no-files-found: error

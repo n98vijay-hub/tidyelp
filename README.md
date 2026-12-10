@@ -54,6 +54,10 @@ npm run dev           # the interface in a browser, with sample data
 cargo test --manifest-path core/Cargo.toml   # engine tests
 ```
 
+## Releasing
+
+Pushing a version tag such as `v0.2.0` builds installers for Windows, Mac and Linux into a draft GitHub release. See [docs/RELEASING.md](docs/RELEASING.md), including the signing secrets.
+
 ## Safety rules
 
 All file changes go through `core/src/safefs.rs` and `core/src/actions.rs`:
