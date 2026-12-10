@@ -3,11 +3,14 @@ import {
   applyFix, fileItem, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
   storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
-  resetMemory, importOldMemory, Undone,
+  resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
+  DiskDay, diskHistory, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
 } from "./api";
 import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./brain";
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
+import { DownloadsPanel, RulesPanel } from "./filing";
+import { BackgroundPanel, StorageHistoryPanel } from "./settings";
 import { Mood, PipStage, Quality } from "./pip/Pip";
 import "./App.css";
 
@@ -40,6 +43,28 @@ export default function App() {
   const [digest, setDigest] = useState<DigestSettings | null>(null);
   const [localAi, setLocalAi] = useState(false);
   const [thinking, setThinking] = useState(false);
+  const [rules, setRules] = useState<Rule[]>([]);
+  const [proposal, setProposal] = useState<Proposal | null>(null);
+  const [diskDays, setDiskDays] = useState<DiskDay[]>([]);
+  const [autostart, setAutostartState] = useState<boolean | null>(null);
+  const showingDownloads = useRef(false);
+  showingDownloads.current = suggestions.length > 0;
+
+  useEffect(() => {
+    listRules().then(setRules).catch(() => {});
+    diskHistory().then(setDiskDays).catch(() => {});
+    getAutostart().then(setAutostartState).catch(() => setAutostartState(null));
+    let stop: (() => void) | undefined;
+    let gone = false;
+    onDownloadsChanged((n) => {
+      if (showingDownloads.current) scanDownloads().then(setSuggestions).catch(() => {});
+      else say(`I noticed ${n === 1 ? "a new download" : `${n} new downloads`}. Tap "Tidy my downloads" to see where they'd go.`);
+    }).then((f) => (gone ? f() : (stop = f)));
+    return () => {
+      gone = true;
+      stop?.();
+    };
+  }, []);
 
   useEffect(() => {
     getDigestSettings().then(setDigest).catch(() => setDigest(null));
@@ -98,6 +123,7 @@ export default function App() {
         setSpeech("Checking how your computer is doing…");
         const s = await systemStatus();
         setStatus(s);
+        diskHistory().then(setDiskDays).catch(() => {});
         const disk = s.disks[0];
         say(
           `Health score ${s.health_score}. ` +
@@ -136,16 +162,88 @@ export default function App() {
     }
   }
 
-  async function approve(s: OrganizeItem) {
+  async function approve(s: OrganizeItem, folder?: string) {
     setMood("work");
     try {
-      await fileItem(s.id);
+      const done = await fileItem(s.id, folder);
       setSuggestions((list) => list.filter((x) => x.id !== s.id));
-      say(`Filed ${s.file_name} in ${s.destination}.`, "happy");
+      setProposal(done.proposal);
+      say(`Filed ${s.file_name}${folder ? ` in ${folder}` : ` in ${s.destination}`}.`, "happy");
     } catch (e) {
       say(`I couldn't move that one: ${String(e)}`);
     } finally {
       refreshHistory();
+    }
+  }
+
+  async function checkDownload(s: OrganizeItem) {
+    setBusy(true);
+    setMood("work");
+    setSpeech(`Asking your antivirus about ${s.file_name}…`);
+    try {
+      const r = await scanDownload(s.id);
+      if (r.result === "clean")
+        say(`${r.engine} found nothing in ${s.file_name}. The warning signs are still worth a thought: only open it if you trust where it came from.`);
+      else if (r.result === "threats") say(`${r.engine} flagged ${s.file_name} as a threat. Don't open it. Your antivirus can quarantine it.`);
+      else if (r.result === "no_engine") say(r.hint);
+      else say(`The check didn't finish: ${r.message}`);
+    } catch (e) {
+      say(`I couldn't check it: ${String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function acceptProposal(p: Proposal) {
+    try {
+      setRules(await saveRule(p.kind, p.value, p.folder));
+      setProposal(null);
+      say(`Got it. From now on I'll suggest Documents/${p.folder} for those. You can change it under Your filing rules.`, "happy");
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function declineProposal(p: Proposal) {
+    setProposal(null);
+    try {
+      await declineRule(p);
+    } catch {
+      /* the offer may come back; nothing else changes */
+    }
+  }
+
+  async function addRule(kind: RuleKind, value: string, folder: string): Promise<boolean> {
+    try {
+      setRules(await saveRule(kind, value, folder));
+      return true;
+    } catch (e) {
+      say(String(e));
+      return false;
+    }
+  }
+
+  async function removeRule(id: number) {
+    try {
+      setRules(await deleteRule(id));
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function changeBackground(next: DigestSettings) {
+    try {
+      setDigest(await setBackgroundSettings(next));
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function changeAutostart(on: boolean) {
+    try {
+      setAutostartState(await setAutostart(on));
+    } catch (e) {
+      say(`I couldn't change that: ${String(e)}`);
     }
   }
 
@@ -304,31 +402,16 @@ export default function App() {
             </div>
           </div>
 
-          {suggestions.length > 0 && (
-            <div className="card">
-              <h2>Where your files go</h2>
-              <ul className="list">
-                {suggestions.map((s) => (
-                  <li key={s.id}>
-                    <div>
-                      <strong>{s.file_name}</strong>
-                      <span>
-                        {s.destination} · {s.reason}
-                      </span>
-                      {s.sensitive && <em>Looks private: check where it should go</em>}
-                      {s.syncs_to && <em className="sync">This folder syncs to {s.syncs_to}</em>}
-                    </div>
-                    <button type="button" onClick={() => approve(s)}>
-                      Approve
-                    </button>
-                  </li>
-                ))}
-              </ul>
-              <button type="button" className="link" onClick={undo}>
-                Undo last move
-              </button>
-            </div>
-          )}
+          <DownloadsPanel
+            items={suggestions}
+            onApprove={approve}
+            onCheck={checkDownload}
+            onUndo={undo}
+            proposal={proposal}
+            onAccept={acceptProposal}
+            onDecline={declineProposal}
+            busy={busy}
+          />
 
           {space && <SpacePanel view={space} choice={choice} setChoice={setChoice} onTrash={cleanUp} busy={busy} />}
 
@@ -408,6 +491,12 @@ export default function App() {
               </button>
             </div>
           )}
+
+          {digest && <BackgroundPanel settings={digest} onChange={changeBackground} autostart={autostart} onAutostart={changeAutostart} />}
+
+          <StorageHistoryPanel days={diskDays} />
+
+          <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} />
 
           <HistoryPanel entries={entries} onUndo={undoOne} busy={busy} />
 

@@ -73,3 +73,24 @@ button, input, select { font: inherit; }
 .list li .actions .link { margin: 0; }
 .history li span { font-size: 12px; }
 .list li .actions button.link { background: none; color: var(--teal); padding: 6px 0; border: 0; font-weight: 600; }
+.list li em.warn { color: #b91c1c; }
+.list li .note { font-size: 12px; }
+.list li.download > div { flex: 1; }
+.list li .row { margin-top: 4px; }
+.list li .row label { font-size: 13px; }
+.offer { background: #fff7e6; border-radius: 14px; padding: 10px 12px; margin-bottom: 10px; font-size: 14px; }
+.offer p { margin: 0 0 6px; }
+.offer .actions { display: flex; gap: 12px; align-items: center; }
+.offer .actions button:not(.link) { padding: 8px 14px; border-radius: 10px; border: 0; background: var(--teal); color: #fff; font-weight: 700; cursor: pointer; }
+.offer .actions .link { margin: 0; }
+.rule-form select { padding: 6px 8px; border-radius: 10px; border: 2px solid var(--line); background: #fff; }
+.list li > button.link { background: none; color: var(--teal); padding: 6px 0; }
+.trend { display: grid; grid-template-columns: 1fr; gap: 2px; margin-bottom: 10px; font-size: 13px; color: var(--teal); }
+.trend svg { width: 100%; height: 40px; }
+.trend span { color: #5e5a70; }
+.trend strong { color: #24243a; }
+.list li div.actions { flex-direction: row; flex-wrap: wrap; gap: 14px; align-items: center; }
+.list li div.actions .link { margin: 0; padding: 4px 0; }
+.row > span.grow { flex: 1; min-width: 0; }
+.list li form.row label { flex-basis: 100%; }
+.list li form.row input { min-width: 120px; }

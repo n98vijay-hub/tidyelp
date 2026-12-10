@@ -1,6 +1,7 @@
 // Bridge to the Rust core. Falls back to sample data when run in a plain
 // browser (`npm run dev`) so the UI can be worked on without the desktop shell.
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export type OrganizeItem = {
   id: number;
@@ -10,8 +11,14 @@ export type OrganizeItem = {
   reason: string;
   sensitive: boolean;
   syncs_to: string | null;
+  /** Download Guardian warning signs. Not virus detections. */
+  signals: Signal[];
 };
-export type Done = { entry_id: number; to: string | null; bytes: number };
+export type Signal = { kind: string; text: string };
+export type RuleKind = "extension" | "name_contains";
+export type Rule = { id: number; kind: RuleKind; value: string; folder: string; created_at: number };
+export type Proposal = { kind: RuleKind; value: string; folder: string; times: number };
+export type Done = { entry_id: number; to: string | null; bytes: number; proposal: Proposal | null };
 export type Undone = { restored_to: string | null; how_to: string | null };
 export type Entry = {
   id: number;
@@ -37,9 +44,9 @@ const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 
 // Sample data for `npm run dev` in a plain browser only. The desktop app never uses it.
 const sample: OrganizeItem[] = [
-  { id: 1, file_name: "scan_0012.txt", category: "Government ID", destination: "Documents/Personal/Government IDs", reason: "Found a Social Security number pattern", sensitive: true, syncs_to: null },
-  { id: 2, file_name: "W2_2026.pdf", category: "Tax", destination: "Documents/Finance/Taxes", reason: "Name looks like a tax form", sensitive: false, syncs_to: "OneDrive" },
-  { id: 3, file_name: "Zoom_setup.exe", category: "Installer", destination: "Documents/Installers", reason: "Installer file, usually safe to remove after installing", sensitive: false, syncs_to: null },
+  { id: 1, file_name: "scan_0012.txt", category: "Government ID", destination: "Documents/Personal/Government IDs", reason: "Found a Social Security number pattern", sensitive: true, syncs_to: null, signals: [] },
+  { id: 2, file_name: "W2_2026.pdf", category: "Tax", destination: "Documents/Finance/Taxes", reason: "Name looks like a tax form", sensitive: false, syncs_to: "OneDrive", signals: [] },
+  { id: 3, file_name: "invoice.pdf.exe", category: "Installer", destination: "Documents/Installers", reason: "Installer file, usually safe to remove after installing", sensitive: false, syncs_to: null, signals: [{ kind: "double_extension", text: "It's named like a .pdf file but it's a program (.exe)" }] },
 ];
 let sampleHistory: Entry[] = [];
 
@@ -47,11 +54,57 @@ export async function scanDownloads(): Promise<OrganizeItem[]> {
   return inTauri ? invoke("scan_downloads") : sample;
 }
 
-export async function fileItem(id: number): Promise<Done> {
-  if (inTauri) return invoke("file_item", { id });
+/** Files an item. `folder` is a folder inside Documents the user picked instead of Pip's. */
+export async function fileItem(id: number, folder?: string): Promise<Done> {
+  if (inTauri) return invoke("file_item", { id, folder: folder ?? null });
   const s = sample.find((x) => x.id === id)!;
   sampleHistory = [{ id: sampleHistory.length + 1, batch: 1, created_at: Date.now() / 1000, op: "move", src: "/Downloads/" + s.file_name, dst: "/" + s.destination + "/" + s.file_name, size: 1000, status: "done", detail: null, undone_at: null }, ...sampleHistory];
-  return { entry_id: sampleHistory[0].id, to: sampleHistory[0].dst, bytes: 1000 };
+  return { entry_id: sampleHistory[0].id, to: sampleHistory[0].dst, bytes: 1000, proposal: null };
+}
+
+export async function scanDownload(id: number): Promise<ScanResult> {
+  return inTauri ? invoke("scan_download", { id }) : { result: "no_engine", hint: "Sample mode has no antivirus." };
+}
+
+let sampleRules: Rule[] = [];
+
+export async function listRules(): Promise<Rule[]> {
+  return inTauri ? invoke("list_rules") : sampleRules;
+}
+
+export async function saveRule(kind: RuleKind, value: string, folder: string): Promise<Rule[]> {
+  if (inTauri) return invoke("save_rule", { kind, value, folder });
+  return (sampleRules = [...sampleRules, { id: Date.now(), kind, value, folder, created_at: Date.now() / 1000 }]);
+}
+
+export async function deleteRule(id: number): Promise<Rule[]> {
+  if (inTauri) return invoke("delete_rule", { id });
+  return (sampleRules = sampleRules.filter((r) => r.id !== id));
+}
+
+export async function declineRule(p: Proposal): Promise<void> {
+  if (inTauri) await invoke("decline_rule", { kind: p.kind, value: p.value, folder: p.folder });
+}
+
+export type DiskDay = { day: string; mount: string; total_gb: number; free_gb: number };
+
+export async function diskHistory(): Promise<DiskDay[]> {
+  if (inTauri) return invoke("disk_history");
+  return [40, 38, 35, 41, 30].map((free, i) => ({ day: `2026-12-0${i + 1}`, mount: "/", total_gb: 512, free_gb: free }));
+}
+
+export async function getAutostart(): Promise<boolean> {
+  return inTauri ? invoke("get_autostart") : false;
+}
+
+export async function setAutostart(enabled: boolean): Promise<boolean> {
+  return inTauri ? invoke("set_autostart", { enabled }) : enabled;
+}
+
+/** Calls back when the app notices new downloads. Returns a function that stops listening. */
+export async function onDownloadsChanged(cb: (count: number) => void): Promise<() => void> {
+  if (!inTauri) return () => {};
+  return listen<number>("downloads-changed", (e) => cb(e.payload));
 }
 
 export async function undoLast(): Promise<Undone | null> {
@@ -140,9 +193,17 @@ export function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
-export type DigestSettings = { enabled: boolean; time: string; last_sent: string | null };
+export type DigestSettings = {
+  enabled: boolean;
+  time: string;
+  last_sent: string | null;
+  watch_downloads: boolean;
+  quiet_enabled: boolean;
+  quiet_start: string;
+  quiet_end: string;
+};
 export type Digest = { title: string; body: string };
-let sampleDigest: DigestSettings = { enabled: true, time: "08:00", last_sent: null };
+let sampleDigest: DigestSettings = { enabled: true, time: "08:00", last_sent: null, watch_downloads: true, quiet_enabled: true, quiet_start: "22:00", quiet_end: "08:00" };
 
 export async function getDigestSettings(): Promise<DigestSettings> {
   return inTauri ? invoke("get_digest_settings") : sampleDigest;
@@ -152,6 +213,12 @@ export async function setDigestSettings(enabled: boolean, time: string): Promise
   if (inTauri) return invoke("set_digest_settings", { enabled, time });
   sampleDigest = { ...sampleDigest, enabled, time };
   return sampleDigest;
+}
+
+export async function setBackgroundSettings(s: Pick<DigestSettings, "watch_downloads" | "quiet_enabled" | "quiet_start" | "quiet_end">): Promise<DigestSettings> {
+  if (inTauri)
+    return invoke("set_background_settings", { watchDownloads: s.watch_downloads, quietEnabled: s.quiet_enabled, quietStart: s.quiet_start, quietEnd: s.quiet_end });
+  return (sampleDigest = { ...sampleDigest, ...s });
 }
 
 export async function sendDigestNow(): Promise<Digest> {
