@@ -5,10 +5,13 @@
 //!   backend found itself, never on paths sent from the interface;
 //! - the action journal: every move and trash, written before it happens
 //!   and completed after, so undo and crash recovery work after a restart;
-//! - Pip's memory (name and facts), which the user can see, edit and reset.
+//! - Pip's memory (name and facts), which the user can see, edit and reset;
+//! - filing rules the user made or accepted, and the folder choices they're learned from;
+//! - free disk space per day, for the storage history.
 //!
 //! The database stores file paths and sizes, never file contents.
 
+use crate::rules::{Choice, Match, Rule};
 use crate::safefs::Fingerprint;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -59,6 +62,35 @@ const MIGRATIONS: &[&str] = &[
         id INTEGER PRIMARY KEY,
         text TEXT NOT NULL UNIQUE,
         created_at INTEGER NOT NULL
+    );",
+    // 2: filing rules, what was learned from filings, and disk use over time
+    "CREATE TABLE rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        value TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE(kind, value)
+    );
+    CREATE TABLE rule_declines (
+        kind TEXT NOT NULL,
+        value TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        PRIMARY KEY(kind, value, folder)
+    );
+    CREATE TABLE filing_choices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ext TEXT NOT NULL,
+        suggested TEXT NOT NULL,
+        chosen TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE disk_history (
+        day TEXT NOT NULL,
+        mount TEXT NOT NULL,
+        total_gb REAL NOT NULL,
+        free_gb REAL NOT NULL,
+        PRIMARY KEY(day, mount)
     );",
 ];
 
@@ -313,10 +345,118 @@ impl Db {
     }
 
     /// Forgets everything Pip learned: the name and all facts.
+    /// Also forgets past filing choices and declined rule offers. Rules the
+    /// user made or accepted stay, since they're listed and edited separately.
     pub fn reset_memory(&self) -> Result<()> {
         self.conn.execute("DELETE FROM facts", [])?;
         self.conn.execute("DELETE FROM prefs WHERE key = 'name'", [])?;
+        self.conn.execute("DELETE FROM filing_choices", [])?;
+        self.conn.execute("DELETE FROM rule_declines", [])?;
         Ok(())
+    }
+
+    // ---- filing rules and learning ----
+
+    pub fn rules(&self) -> Result<Vec<Rule>> {
+        let mut st = self.conn.prepare("SELECT id, kind, value, folder, created_at FROM rules ORDER BY id")?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, kind, value, folder, created_at) = row?;
+            if let Some(kind) = Match::parse(&kind) {
+                out.push(Rule { id, kind, value, folder, created_at });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds a rule, or changes the folder of the rule with the same match.
+    /// Values must already be cleaned with `rules::clean_value`/`clean_folder`.
+    pub fn save_rule(&self, kind: Match, value: &str, folder: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rules (kind, value, folder, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, value) DO UPDATE SET folder = excluded.folder",
+            params![kind.as_str(), value, folder, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rule(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM rules WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn decline_rule(&self, kind: Match, value: &str, folder: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO rule_declines (kind, value, folder) VALUES (?1, ?2, ?3)",
+            params![kind.as_str(), value, folder],
+        )?;
+        Ok(())
+    }
+
+    pub fn declined_rules(&self) -> Result<Vec<(Match, String, String)>> {
+        let mut st = self.conn.prepare("SELECT kind, value, folder FROM rule_declines")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (k, v, f) = row?;
+            if let Some(k) = Match::parse(&k) {
+                out.push((k, v, f));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records the file type and folders of one filing (never the file name). Keeps the newest 200.
+    pub fn add_choice(&self, c: &Choice) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO filing_choices (ext, suggested, chosen, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![c.ext, c.suggested, c.chosen, now()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM filing_choices WHERE id NOT IN (SELECT id FROM filing_choices ORDER BY id DESC LIMIT 200)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Filing choices, newest first.
+    pub fn choices(&self) -> Result<Vec<Choice>> {
+        let mut st = self.conn.prepare("SELECT ext, suggested, chosen FROM filing_choices ORDER BY id DESC")?;
+        let rows = st.query_map([], |r| Ok(Choice { ext: r.get(0)?, suggested: r.get(1)?, chosen: r.get(2)? }))?;
+        rows.collect()
+    }
+
+    // ---- disk use over time ----
+
+    /// Saves today's free space for each disk. A later call on the same day replaces it.
+    pub fn record_disks(&self, day: &str, disks: &[(String, f64, f64)]) -> Result<()> {
+        for (mount, total_gb, free_gb) in disks {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO disk_history (day, mount, total_gb, free_gb) VALUES (?1, ?2, ?3, ?4)",
+                params![day, mount, total_gb, free_gb],
+            )?;
+        }
+        self.conn.execute(
+            "DELETE FROM disk_history WHERE day NOT IN (SELECT DISTINCT day FROM disk_history ORDER BY day DESC LIMIT 400)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Free space per day, oldest first, for the last `days` days recorded.
+    pub fn disk_history(&self, days: u32) -> Result<Vec<DiskDay>> {
+        let mut st = self.conn.prepare(
+            "SELECT day, mount, total_gb, free_gb FROM disk_history
+             WHERE day IN (SELECT DISTINCT day FROM disk_history ORDER BY day DESC LIMIT ?1)
+             ORDER BY day, mount",
+        )?;
+        let rows = st.query_map([days], |r| {
+            Ok(DiskDay { day: r.get(0)?, mount: r.get(1)?, total_gb: r.get(2)?, free_gb: r.get(3)? })
+        })?;
+        rows.collect()
     }
 }
 
@@ -419,6 +559,14 @@ impl Entry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DiskDay {
+    pub day: String,
+    pub mount: String,
+    pub total_gb: f64,
+    pub free_gb: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Fact {
     pub id: i64,
     pub text: String,
@@ -491,5 +639,43 @@ mod tests {
         db.reset_memory().unwrap();
         assert!(db.facts().unwrap().is_empty());
         assert_eq!(db.pref("name").unwrap(), None);
+    }
+
+    #[test]
+    fn rules_choices_and_declines() {
+        let db = Db::in_memory().unwrap();
+        db.save_rule(Match::Extension, "stl", "3D").unwrap();
+        db.save_rule(Match::Extension, "stl", "Hobbies/3D").unwrap();
+        db.save_rule(Match::NameContains, "invoice", "Bills").unwrap();
+        let rules = db.rules().unwrap();
+        assert_eq!(rules.len(), 2, "same match updates the folder");
+        assert_eq!(rules[0].folder, "Hobbies/3D");
+        db.delete_rule(rules[1].id).unwrap();
+        assert_eq!(db.rules().unwrap().len(), 1);
+
+        let c = Choice { ext: "stl".into(), suggested: "Other".into(), chosen: "3D".into() };
+        db.add_choice(&c).unwrap();
+        db.add_choice(&Choice { chosen: "New".into(), ..c.clone() }).unwrap();
+        assert_eq!(db.choices().unwrap()[0].chosen, "New", "newest first");
+        db.decline_rule(Match::Extension, "stl", "3D").unwrap();
+        db.decline_rule(Match::Extension, "stl", "3D").unwrap();
+        assert_eq!(db.declined_rules().unwrap().len(), 1);
+
+        db.reset_memory().unwrap();
+        assert!(db.choices().unwrap().is_empty());
+        assert!(db.declined_rules().unwrap().is_empty());
+        assert_eq!(db.rules().unwrap().len(), 1, "accepted rules stay");
+    }
+
+    #[test]
+    fn disk_history_keeps_one_row_per_day() {
+        let db = Db::in_memory().unwrap();
+        db.record_disks("2026-12-01", &[("/".into(), 500.0, 100.0)]).unwrap();
+        db.record_disks("2026-12-01", &[("/".into(), 500.0, 90.0)]).unwrap();
+        db.record_disks("2026-12-02", &[("/".into(), 500.0, 80.0)]).unwrap();
+        let h = db.disk_history(30).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].day.as_str(), h[0].free_gb), ("2026-12-01", 90.0));
+        assert_eq!(db.disk_history(1).unwrap()[0].day, "2026-12-02");
     }
 }

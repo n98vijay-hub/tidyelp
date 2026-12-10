@@ -6,6 +6,7 @@ description = "Tidyelp's engine: file organizing, sensitive data detection, syst
 
 [dependencies]
 dirs = "7"
+lopdf = { version = "0.48", default-features = false }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -14,6 +15,7 @@ sha2 = "0.11.3"
 sysinfo = "0.40"
 trash = "5.4.0"
 ureq = { version = "3.6.0", features = ["json"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3"

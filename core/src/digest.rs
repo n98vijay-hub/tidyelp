@@ -21,12 +21,51 @@ pub struct Settings {
     /// What the user likes to be called, as Pip learned it.
     #[serde(default)]
     pub name: Option<String>,
+    /// Tell the user about new downloads. Nothing is moved either way.
+    #[serde(default = "yes")]
+    pub watch_downloads: bool,
+    /// No notifications between these times, except the morning update the user scheduled.
+    #[serde(default = "yes")]
+    pub quiet_enabled: bool,
+    #[serde(default = "quiet_start")]
+    pub quiet_start: String,
+    #[serde(default = "quiet_end")]
+    pub quiet_end: String,
+}
+
+fn yes() -> bool {
+    true
+}
+fn quiet_start() -> String {
+    "22:00".into()
+}
+fn quiet_end() -> String {
+    "08:00".into()
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: true, time: "08:00".into(), last_sent: None, name: None }
+        Settings {
+            enabled: true,
+            time: "08:00".into(),
+            last_sent: None,
+            name: None,
+            watch_downloads: true,
+            quiet_enabled: true,
+            quiet_start: quiet_start(),
+            quiet_end: quiet_end(),
+        }
     }
+}
+
+/// True during quiet hours. The range can cross midnight ("22:00" to "08:00").
+/// Equal start and end means no quiet hours.
+pub fn quiet_now(settings: &Settings, now_minutes: u32) -> bool {
+    let (Some(start), Some(end)) = (parse_time(&settings.quiet_start), parse_time(&settings.quiet_end)) else {
+        return false;
+    };
+    settings.quiet_enabled
+        && if start <= end { (start..end).contains(&now_minutes) } else { now_minutes >= start || now_minutes < end }
 }
 
 /// Parses "HH:MM" into minutes after midnight.
@@ -84,6 +123,26 @@ fn plural(n: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_hours_cross_midnight() {
+        let s = Settings::default();
+        assert!(quiet_now(&s, 23 * 60));
+        assert!(quiet_now(&s, 2 * 60));
+        assert!(!quiet_now(&s, 8 * 60));
+        assert!(!quiet_now(&s, 12 * 60));
+        let day = Settings { quiet_start: "13:00".into(), quiet_end: "14:00".into(), ..Settings::default() };
+        assert!(quiet_now(&day, 13 * 60 + 30));
+        assert!(!quiet_now(&day, 14 * 60));
+        assert!(!quiet_now(&Settings { quiet_enabled: false, ..Settings::default() }, 23 * 60));
+    }
+
+    #[test]
+    fn old_settings_files_get_the_new_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"enabled":true,"time":"07:30"}"#).unwrap();
+        assert!(s.watch_downloads && s.quiet_enabled);
+        assert_eq!((s.quiet_start.as_str(), s.quiet_end.as_str()), ("22:00", "08:00"));
+    }
     use crate::system::DiskInfo;
 
     fn status() -> Status {

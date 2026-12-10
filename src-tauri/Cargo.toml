@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,6 +26,8 @@ dirs = "7"
 tidyelp-core = { path = "../core" }
 tauri-plugin-notification = "2.8.1"
 chrono = { version = "0.4.46", features = ["clock"] }
+tauri-plugin-autostart = "2.7"
+tauri-plugin-single-instance = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -33,6 +35,12 @@ chrono = { version = "0.4.46", features = ["clock"] }
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# Not "abort": documents are read on a separate thread so a broken file can't crash the app,
+# and that only works if a panic unwinds that thread instead of ending the process.
+panic = "unwind"
 strip = true
 
+
+[target."cfg(target_os = \"linux\")".dependencies]
+# Checks the tray library is installed before making a tray icon (it panics otherwise).
+libloading = "0.9.1"
