@@ -198,9 +198,15 @@ pub fn file_item_in(
         .map_err(db_err)?;
     match safefs::move_into(&item.path, &dest, item.fp) {
         Ok(m) => {
+            // Journal where it went first, so undo works even if the check below fails.
             db.finish(entry, Some(&m.to)).map_err(db_err)?;
             db.remove_item(id).map_err(db_err)?;
             let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Err(e) = safefs::confirm_moved(&item.path, &m.to, &roots.all(), item.fp) {
+                return Err(format!(
+                    "Pip moved {name} but couldn't confirm it arrived ({e}). Check \"What Pip did\" to undo it."
+                ));
+            }
             let choice = Choice { ext: rules::ext_of(&name), suggested: relative(&suggested, &root), chosen: relative(&dest, &root) };
             // Learning is a convenience: if it fails, the file was still filed.
             let proposal = learn.then(|| db.add_choice(&choice).ok()).flatten().and_then(|_| {
@@ -359,7 +365,7 @@ pub fn trash_items(db: &Db, ids: &[i64], roots: &[PathBuf]) -> Result<TrashOutco
             continue;
         }
         let entry = db.begin(batch, Op::Trash, &item.path, None, item.fp).map_err(db_err)?;
-        match safefs::trash(&item.path, roots, item.fp) {
+        match safefs::trash(&item.path, roots, item.fp).and_then(|()| safefs::confirm_trashed(&item.path)) {
             Ok(()) => {
                 db.finish(entry, None).map_err(db_err)?;
                 db.remove_item(item.id).map_err(db_err)?;
@@ -391,7 +397,7 @@ pub fn trash_paths(db: &Db, paths: &[PathBuf], roots: &[PathBuf]) -> Result<Tras
         let Ok(meta) = safefs::regular_file(p) else { continue };
         let fp = safefs::fingerprint(&meta);
         let entry = db.begin(batch, Op::Trash, p, None, fp).map_err(db_err)?;
-        match safefs::trash(p, roots, fp) {
+        match safefs::trash(p, roots, fp).and_then(|()| safefs::confirm_trashed(p)) {
             Ok(()) => {
                 db.finish(entry, None).map_err(db_err)?;
                 out.moved += 1;

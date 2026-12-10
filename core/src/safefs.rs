@@ -299,6 +299,42 @@ fn copy_across(src: &Path, dir: &Path, file_name: &str, expected: Fingerprint) -
     result
 }
 
+/// Checks, after a move, that it really happened: the new file is a plain
+/// file of the expected size inside `roots`, and nothing is left at the old path.
+/// Pip only reports a move as done once this passes.
+pub fn confirm_moved(from: &Path, to: &Path, roots: &[PathBuf], expected: Fingerprint) -> Result<(), SafeError> {
+    let meta = regular_file(to)?;
+    if !within(to, roots) {
+        return Err(SafeError::OutsideAllowed(to.to_path_buf()));
+    }
+    if meta.len() != expected.size {
+        return Err(SafeError::Changed(to.to_path_buf()));
+    }
+    if gone(from)? {
+        Ok(())
+    } else {
+        Err(SafeError::Io(io::Error::other(format!("{} is still in its old place", name(from)))))
+    }
+}
+
+/// Checks, after sending a file to the Trash, that it left its folder.
+pub fn confirm_trashed(path: &Path) -> Result<(), SafeError> {
+    if gone(path)? {
+        Ok(())
+    } else {
+        Err(SafeError::Io(io::Error::other(format!("{} is still there, so it didn't go to the Trash", name(path)))))
+    }
+}
+
+/// True if nothing (not even a broken link) is at `path`.
+fn gone(path: &Path) -> Result<bool, SafeError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Sends a plain file to the system Trash after checking it is still the
 /// file the scan saw.
 pub fn trash(path: &Path, roots: &[PathBuf], expected: Fingerprint) -> Result<(), SafeError> {
@@ -403,5 +439,36 @@ mod tests {
         assert!(!safe_file_name("../x"));
         assert!(!safe_file_name("a/b"));
         assert!(!safe_file_name(".."));
+    }
+
+    #[test]
+    fn confirms_real_moves_only() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let roots = [dst.path().to_path_buf()];
+        let (p, fp) = write(src.path(), "a.txt", "hello");
+        let m = move_into(&p, dst.path(), fp).unwrap();
+        confirm_moved(&p, &m.to, &roots, fp).unwrap();
+
+        // Destination missing.
+        assert!(matches!(confirm_moved(&p, &dst.path().join("nope.txt"), &roots, fp), Err(SafeError::Missing(_))));
+        // Destination outside the allowed folders.
+        assert!(matches!(confirm_moved(&p, &m.to, &[src.path().to_path_buf()], fp), Err(SafeError::OutsideAllowed(_))));
+        // Wrong size.
+        let bigger = Fingerprint { size: fp.size + 1, ..fp };
+        assert!(matches!(confirm_moved(&p, &m.to, &roots, bigger), Err(SafeError::Changed(_))));
+        // Source still there.
+        let (p2, fp2) = write(src.path(), "b.txt", "hello");
+        fs::copy(&p2, dst.path().join("b.txt")).unwrap();
+        assert!(confirm_moved(&p2, &dst.path().join("b.txt"), &roots, fp2).is_err());
+    }
+
+    #[test]
+    fn confirms_trash_only_when_the_file_left() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, _) = write(d.path(), "a.txt", "x");
+        assert!(confirm_trashed(&p).is_err());
+        fs::remove_file(&p).unwrap();
+        confirm_trashed(&p).unwrap();
     }
 }
