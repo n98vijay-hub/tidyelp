@@ -68,3 +68,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build:site
+      - run: npm run check:api

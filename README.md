@@ -48,3 +48,7 @@ cargo test --manifest-path core/Cargo.toml   # engine tests
 - Pip only moves files out of Downloads, and only after you approve.
 - Files are never overwritten. A name clash becomes `name (2).ext`.
 - Filed items only go into folders inside Documents.
+
+## Website waitlist
+
+`api/waitlist.ts` saves signups to a private Vercel Blob store. It slows down repeat signups from one visitor in code, but that limit lives in one server's memory. For a hard limit, add a Vercel Firewall rule: path `/api/waitlist`, rate limit 5 requests per 10 minutes per IP, then deny.
