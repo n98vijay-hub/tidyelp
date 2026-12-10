@@ -1,7 +1,9 @@
 # Releasing Tidyelp
 
 1. Set the same version (for example `0.2.0`) in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, and merge that to `main`.
-2. Tag it and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+2. Start the build, one of two ways:
+   - On GitHub, open Actions, pick **Release**, click **Run workflow** on `main`. It uses the version in `tauri.conf.json` and makes the tag `v0.2.0` when the draft is published.
+   - Or push a tag: `git tag v0.2.0 && git push origin v0.2.0`.
 3. The **Release** workflow checks that the tag matches all three versions, runs the tests, and builds installers:
    - Windows: `.msi` and `.exe` (NSIS)
    - Mac: `.dmg` for Apple silicon and for Intel
