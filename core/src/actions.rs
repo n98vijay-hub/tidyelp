@@ -157,6 +157,21 @@ pub fn organize_path(db: &Db, id: i64) -> Result<PathBuf> {
 /// `folder` replaces Pip's suggestion with a folder the user picked, inside the
 /// same root (Documents, or the private folder for private files).
 pub fn file_item(db: &Db, id: i64, folder: Option<&str>, downloads: &Path, roots: &FilingRoots) -> Result<Done> {
+    file_item_in(db, id, folder, None, true, downloads, roots)
+}
+
+/// Like `file_item`, inside an existing journal batch (so a whole plan can be
+/// undone together). `learn` is false for plan steps: folders an AI picked
+/// aren't the user's habits.
+pub fn file_item_in(
+    db: &Db,
+    id: i64,
+    folder: Option<&str>,
+    batch: Option<i64>,
+    learn: bool,
+    downloads: &Path,
+    roots: &FilingRoots,
+) -> Result<Done> {
     let item = db
         .item(id, "organize")
         .map_err(db_err)?
@@ -174,7 +189,10 @@ pub fn file_item(db: &Db, id: i64, folder: Option<&str>, downloads: &Path, roots
         }
     };
     safefs::verify(&item.path, &[downloads.to_path_buf()], item.fp).map_err(|e| e.to_string())?;
-    let batch = db.new_batch().map_err(db_err)?;
+    let batch = match batch {
+        Some(b) => b,
+        None => db.new_batch().map_err(db_err)?,
+    };
     let entry = db
         .begin(batch, Op::Move, &item.path, Some(&dest), item.fp)
         .map_err(db_err)?;
@@ -185,7 +203,7 @@ pub fn file_item(db: &Db, id: i64, folder: Option<&str>, downloads: &Path, roots
             let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let choice = Choice { ext: rules::ext_of(&name), suggested: relative(&suggested, &root), chosen: relative(&dest, &root) };
             // Learning is a convenience: if it fails, the file was still filed.
-            let proposal = db.add_choice(&choice).ok().and_then(|_| {
+            let proposal = learn.then(|| db.add_choice(&choice).ok()).flatten().and_then(|_| {
                 let (recent, rules, declined) = (db.choices().ok()?, db.rules().ok()?, db.declined_rules().ok()?);
                 rules::propose(&recent, &rules, &declined)
             });
@@ -402,6 +420,30 @@ fn same_file(a: Fingerprint, b: Fingerprint) -> bool {
 
 /// Undoes one journal entry. `roots` are the folders files may be moved
 /// back from and to (Downloads, Documents, the private folder).
+/// What happened when undoing a whole batch, such as a plan.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct BatchUndone {
+    pub undone: usize,
+    /// File names that couldn't be put back, with the reason.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Undoes every completed step of a batch, newest first. Steps that can't be
+/// undone (moved or changed since) are listed and the rest still go back.
+pub fn undo_batch(db: &Db, batch: i64, roots: &[PathBuf]) -> Result<BatchUndone> {
+    let mut out = BatchUndone::default();
+    for e in db.batch_entries(batch).map_err(db_err)?.into_iter().filter(|e| e.status == "done") {
+        match undo(db, e.id, roots) {
+            Ok(_) => out.undone += 1,
+            Err(why) => {
+                let name = e.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                out.failed.push((name, why));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn undo(db: &Db, entry_id: i64, roots: &[PathBuf]) -> Result<Undone> {
     let e = db.entry(entry_id).map_err(db_err)?.ok_or("Nothing to undo")?;
     if e.status != "done" {
@@ -651,6 +693,27 @@ mod tests {
         let p = second.proposal.unwrap();
         assert_eq!((p.value.as_str(), p.folder.as_str()), ("stl", "Hobbies/3D prints"));
         assert!(s.db.rules().unwrap().is_empty(), "no rule until the user accepts");
+    }
+
+    #[test]
+    fn a_whole_batch_can_be_undone_and_plan_steps_teach_nothing() {
+        let s = setup();
+        for name in ["a.stl", "b.stl", "c.txt"] {
+            fs::write(s.downloads.join(name), name).unwrap();
+        }
+        let items = register_organize(&s.db, &organizer::scan(&s.downloads, &[]).unwrap(), &s.roots).unwrap();
+        let batch = s.db.new_batch().unwrap();
+        for it in &items {
+            let done = file_item_in(&s.db, it.id, Some("Plan/Out"), Some(batch), false, &s.downloads, &s.roots).unwrap();
+            assert_eq!(done.proposal, None);
+        }
+        assert!(s.db.choices().unwrap().is_empty(), "plan steps aren't the user's habits");
+        assert_eq!(s.db.batch_entries(batch).unwrap().len(), 3);
+        let out = undo_batch(&s.db, batch, &all_roots(&s)).unwrap();
+        assert_eq!((out.undone, out.failed.len()), (3, 0));
+        for name in ["a.stl", "b.stl", "c.txt"] {
+            assert!(s.downloads.join(name).exists(), "{name} is back");
+        }
     }
 
     #[test]
