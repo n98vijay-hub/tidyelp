@@ -3,7 +3,9 @@
 //! step to the journal, undo from the journal, and recover after a crash.
 
 use crate::db::{Db, Entry, NewItem, Op};
+use crate::guardian::{self, Signal};
 use crate::organizer::Suggestion;
+use crate::rules::{self, Choice, Proposal};
 use crate::safefs::{self, Fingerprint, SafeError};
 use crate::storage::Report;
 use serde::Serialize;
@@ -47,6 +49,8 @@ pub struct OrganizeItem {
     pub sensitive: bool,
     /// The cloud service the destination syncs to, if any.
     pub syncs_to: Option<String>,
+    /// Download Guardian warning signs. Not virus detections.
+    pub signals: Vec<Signal>,
 }
 
 /// Turns a relative destination like "Finance/Taxes" into a folder under
@@ -107,6 +111,7 @@ pub fn register_organize(db: &Db, suggestions: &[Suggestion], roots: &FilingRoot
             reason,
             sensitive: s.sensitive,
             syncs_to,
+            signals: guardian::signals(&s.path),
         });
     }
     Ok(out)
@@ -123,11 +128,35 @@ pub struct Done {
     pub entry_id: i64,
     pub to: Option<PathBuf>,
     pub bytes: u64,
+    /// A rule Pip offers to make after this filing, for the user to accept or decline.
+    pub proposal: Option<Proposal>,
+}
+
+/// The filing root a destination is under (the deepest one if they nest).
+fn root_of(roots: &FilingRoots, dest: &Path) -> Option<PathBuf> {
+    roots.all().into_iter().filter(|r| dest.starts_with(r)).max_by_key(|r| r.components().count())
+}
+
+/// "Finance/Taxes" for a destination under `root`.
+fn relative(dest: &Path, root: &Path) -> String {
+    dest.strip_prefix(root)
+        .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+        .unwrap_or_default()
+}
+
+/// The path of an item from the latest Downloads scan, for a virus check.
+pub fn organize_path(db: &Db, id: i64) -> Result<PathBuf> {
+    let item = db.item(id, "organize").map_err(db_err)?.ok_or("That item is from an old scan. Scan again first.")?;
+    safefs::verify(&item.path, &[item.path.parent().unwrap_or(Path::new("")).to_path_buf()], item.fp)
+        .map_err(|e| e.to_string())?;
+    Ok(item.path)
 }
 
 /// Files one approved item: checks it's the file the scan saw and still
 /// directly in `downloads`, moves it without replacing anything, and journals it.
-pub fn file_item(db: &Db, id: i64, downloads: &Path, roots: &FilingRoots) -> Result<Done> {
+/// `folder` replaces Pip's suggestion with a folder the user picked, inside the
+/// same root (Documents, or the private folder for private files).
+pub fn file_item(db: &Db, id: i64, folder: Option<&str>, downloads: &Path, roots: &FilingRoots) -> Result<Done> {
     let item = db
         .item(id, "organize")
         .map_err(db_err)?
@@ -135,10 +164,15 @@ pub fn file_item(db: &Db, id: i64, downloads: &Path, roots: &FilingRoots) -> Res
     if item.path.parent() != Some(downloads) {
         return Err("Pip only files things from your Downloads folder".into());
     }
-    let dest = PathBuf::from(item.destination.as_deref().ok_or("No destination")?);
-    if !roots.all().iter().any(|r| dest.starts_with(r)) {
-        return Err("That destination is outside the folders Pip files into".into());
-    }
+    let suggested = PathBuf::from(item.destination.as_deref().ok_or("No destination")?);
+    let root = root_of(roots, &suggested).ok_or("That destination is outside the folders Pip files into")?;
+    let dest = match folder {
+        None => suggested.clone(),
+        Some(f) => {
+            let clean = rules::clean_folder(f).ok_or("Use a folder name inside Documents, like Hobbies/3D prints")?;
+            destination_dir(&root, &clean).ok_or("That folder name can't be used")?
+        }
+    };
     safefs::verify(&item.path, &[downloads.to_path_buf()], item.fp).map_err(|e| e.to_string())?;
     let batch = db.new_batch().map_err(db_err)?;
     let entry = db
@@ -148,11 +182,14 @@ pub fn file_item(db: &Db, id: i64, downloads: &Path, roots: &FilingRoots) -> Res
         Ok(m) => {
             db.finish(entry, Some(&m.to)).map_err(db_err)?;
             db.remove_item(id).map_err(db_err)?;
-            Ok(Done {
-                entry_id: entry,
-                to: Some(m.to),
-                bytes: item.fp.size,
-            })
+            let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let choice = Choice { ext: rules::ext_of(&name), suggested: relative(&suggested, &root), chosen: relative(&dest, &root) };
+            // Learning is a convenience: if it fails, the file was still filed.
+            let proposal = db.add_choice(&choice).ok().and_then(|_| {
+                let (recent, rules, declined) = (db.choices().ok()?, db.rules().ok()?, db.declined_rules().ok()?);
+                rules::propose(&recent, &rules, &declined)
+            });
+            Ok(Done { entry_id: entry, to: Some(m.to), bytes: item.fp.size, proposal })
         }
         Err(e) => {
             let msg = e.to_string();
@@ -582,14 +619,14 @@ mod tests {
     fn files_and_undoes_after_restart() {
         let s = setup();
         fs::write(s.downloads.join("W2_2026.pdf"), "tax").unwrap();
-        let found = organizer::scan(&s.downloads).unwrap();
+        let found = organizer::scan(&s.downloads, &[]).unwrap();
         let items = register_organize(&s.db, &found, &s.roots).unwrap();
         assert_eq!(items[0].destination, "Documents/Finance/Taxes");
-        let done = file_item(&s.db, items[0].id, &s.downloads, &s.roots).unwrap();
+        let done = file_item(&s.db, items[0].id, None, &s.downloads, &s.roots).unwrap();
         let to = done.to.unwrap();
         assert!(to.ends_with("Documents/Finance/Taxes/W2_2026.pdf"));
         // The same ID can't be used twice.
-        assert!(file_item(&s.db, items[0].id, &s.downloads, &s.roots).is_err());
+        assert!(file_item(&s.db, items[0].id, None, &s.downloads, &s.roots).is_err());
 
         // "Restart": undo by journal ID only.
         let entry = s.db.last_undoable_move().unwrap().unwrap();
@@ -600,13 +637,42 @@ mod tests {
     }
 
     #[test]
+    fn user_can_pick_another_folder_and_pip_offers_a_rule() {
+        let s = setup();
+        for name in ["a.stl", "b.stl"] {
+            fs::write(s.downloads.join(name), name).unwrap();
+        }
+        let items = register_organize(&s.db, &organizer::scan(&s.downloads, &[]).unwrap(), &s.roots).unwrap();
+        assert_eq!(items[0].destination, "Documents/Other");
+        let first = file_item(&s.db, items[0].id, Some("Hobbies/3D prints"), &s.downloads, &s.roots).unwrap();
+        assert!(first.to.unwrap().ends_with("Documents/Hobbies/3D prints/a.stl"));
+        assert_eq!(first.proposal, None, "one choice isn't a habit");
+        let second = file_item(&s.db, items[1].id, Some("Hobbies/3D prints"), &s.downloads, &s.roots).unwrap();
+        let p = second.proposal.unwrap();
+        assert_eq!((p.value.as_str(), p.folder.as_str()), ("stl", "Hobbies/3D prints"));
+        assert!(s.db.rules().unwrap().is_empty(), "no rule until the user accepts");
+    }
+
+    #[test]
+    fn picked_folders_cannot_escape_documents() {
+        let s = setup();
+        fs::write(s.downloads.join("a.txt"), "x").unwrap();
+        let items = register_organize(&s.db, &organizer::scan(&s.downloads, &[]).unwrap(), &s.roots).unwrap();
+        for bad in ["../Desktop", "a/../../b", ".ssh", "C:\\Windows"] {
+            assert!(file_item(&s.db, items[0].id, Some(bad), &s.downloads, &s.roots).is_err(), "{bad}");
+        }
+        assert!(s.downloads.join("a.txt").exists());
+        assert!(s.db.history(10).unwrap().is_empty());
+    }
+
+    #[test]
     fn refuses_files_changed_since_the_scan() {
         let s = setup();
         let p = s.downloads.join("notes.txt");
         fs::write(&p, "one").unwrap();
-        let items = register_organize(&s.db, &organizer::scan(&s.downloads).unwrap(), &s.roots).unwrap();
+        let items = register_organize(&s.db, &organizer::scan(&s.downloads, &[]).unwrap(), &s.roots).unwrap();
         fs::write(&p, "something else").unwrap();
-        let err = file_item(&s.db, items[0].id, &s.downloads, &s.roots).unwrap_err();
+        let err = file_item(&s.db, items[0].id, None, &s.downloads, &s.roots).unwrap_err();
         assert!(err.contains("changed"), "{err}");
         assert!(p.exists());
         assert!(s.db.history(10).unwrap().is_empty(), "refused before anything happened");
@@ -618,7 +684,7 @@ mod tests {
         s.roots.documents_syncs_to = Some("OneDrive".into());
         fs::write(s.downloads.join("scan.txt"), "SSN 123-45-6789").unwrap();
         fs::write(s.downloads.join("photo.jpg"), "x").unwrap();
-        let items = register_organize(&s.db, &organizer::scan(&s.downloads).unwrap(), &s.roots).unwrap();
+        let items = register_organize(&s.db, &organizer::scan(&s.downloads, &[]).unwrap(), &s.roots).unwrap();
         let private = items.iter().find(|i| i.sensitive).unwrap();
         assert_eq!(private.destination, "Private/Personal/Government IDs");
         assert_eq!(private.syncs_to, None);
