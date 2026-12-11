@@ -205,7 +205,7 @@ mod tests {
         let mut found: Vec<String> = r.duplicates[0]
             .copies
             .iter()
-            .map(|c| c.path.strip_prefix(d.path()).unwrap().to_string_lossy().into_owned())
+            .map(|c| c.path.strip_prefix(d.path()).unwrap().to_string_lossy().replace('\\', "/"))
             .collect();
         found.sort();
         assert_eq!(found, vec!["Backup/beach.jpg".to_string(), "Photos/beach.jpg".to_string()]);
