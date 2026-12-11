@@ -537,7 +537,7 @@ export default function App() {
             {speech}
           </p>
           <div className="canvas" aria-hidden="true">
-            <PipStage mood={shownMood} quality={savingPower ? "low" : "hd"} lowPower={savingPower} reducedMotion={pipSettings.reducedMotion || savingPower} gesture={gesture} />
+            <PipStage mood={shownMood} quality={savingPower ? "low" : "hd"} lowPower={savingPower} reducedMotion={pipSettings.reducedMotion || savingPower} gesture={gesture} desk={{ vis, now: () => visRef.current }} />
           </div>
           <TaskBoard vis={vis} />
         </section>

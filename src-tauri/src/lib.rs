@@ -148,6 +148,7 @@ fn file_item(
                 item: id,
                 journal_entry: done.entry_id,
                 to_folder: done.to.as_deref().map(folder_of).unwrap_or_default(),
+                new_folder: done.new_folder,
             },
             Err(why) => StepOutcome::Failed { item: id, reason: why.clone() },
         };
@@ -294,6 +295,7 @@ fn run_plan(
                     item: step.item_id,
                     journal_entry: done.entry_id,
                     to_folder: done.to.as_deref().map(folder_of).unwrap_or_default(),
+                    new_folder: done.new_folder,
                 }
             }
             Err(why) => {

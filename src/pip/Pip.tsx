@@ -14,6 +14,9 @@ import type { Pose } from "./director";
 import { blinkAt, BlinkState, gazeAngles, reachTrunk, scheduleBlink, TRUNK, Vec3 } from "./controllers";
 import { findRig, JointName, PipRig, trunkChain } from "./rig";
 import type { GestureFrame } from "./gestures";
+import { step, Spring } from "./springs";
+import { Desk } from "./Desk";
+import type { Vis } from "./visualizer";
 
 /** Pip's poses from the behaviour director, plus "talk" while chatting.
  *  "happy" is the older name for "celebrate". */
@@ -117,11 +120,24 @@ const FIELDS = ["tiltZ", "leanX", "turnY", "lift", "ears", "reachZ", "reachY"] a
 
 /** Code-built stand-in with the artist rig's joint names (see rig.ts), driven
  *  by the same controllers the artist model will use. A prototype, not the final look. */
-function ShapePip({ mood, reducedMotion, gesture }: { mood: Mood; reducedMotion: boolean; gesture?: GestureSource }) {
+function ShapePip({
+  mood,
+  reducedMotion,
+  gesture,
+  tip,
+}: {
+  mood: Mood;
+  reducedMotion: boolean;
+  gesture?: GestureSource;
+  /** Receives the trunk tip's position in the scene every frame (for the desk). */
+  tip?: React.MutableRefObject<THREE.Vector3>;
+}) {
   const root = useRef<THREE.Group>(null);
   const lids = useRef<THREE.Group>(null);
   const mouth = useRef<THREE.Mesh>(null);
-  const held = useRef<THREE.Group>(null);
+  const ears = useRef<Spring>({ x: 0, v: 0 });
+  const tailSwing = useRef<Spring>({ x: 0, v: 0 });
+  const lastTurn = useRef(0);
   const rig = useRef<PipRig | null>(null);
   const trunkAngles = useRef<number[]>(new Array(TRUNK.lengths.length).fill(0));
   const blink = useRef<BlinkState>(scheduleBlink(1, Math.random));
@@ -153,7 +169,6 @@ function ShapePip({ mood, reducedMotion, gesture }: { mood: Mood; reducedMotion:
     const k = 1 - Math.exp(-Math.min(delta, 0.1) * (g ? 12 : 6));
     for (const key of FIELDS) p[key] += (target[key] - p[key]) * k;
     look.current.lerp(new THREE.Vector3(...LOOK[target.look]), k);
-    if (held.current) held.current.visible = !!g?.holding;
     const motion = reducedMotion ? 0.3 : 1;
     const busy = mood === "work" || mood === "recover";
     const joyful = mood === "celebrate" || mood === "happy";
@@ -166,27 +181,51 @@ function ShapePip({ mood, reducedMotion, gesture }: { mood: Mood; reducedMotion:
     r.position.y = p.lift + hop + bob;
     r.rotation.z = p.tiltZ + (busy ? Math.sin(t * 6) * 0.03 * motion : 0);
     r.rotation.x = p.leanX;
-    r.rotation.y = p.turnY + Math.sin(t * 0.4) * 0.12 * motion + (joyful && !reducedMotion ? Math.sin(t * 2.5) * 0.25 : 0);
+    r.rotation.y = p.turnY + Math.sin(t * 0.4) * (g ? 0.02 : 0.12) * motion + (joyful && !reducedMotion ? Math.sin(t * 2.5) * 0.25 : 0);
 
-    // Ears move on their own, slightly out of step with each other.
+    // How fast Pip is turning drives the physics below: ears and tail lag
+    // behind a turn and swing back, feet step, weight shifts.
+    const dt = Math.min(Math.max(delta, 1 / 240), 1 / 15);
+    const turnSpeed = (p.turnY - lastTurn.current) / dt;
+    lastTurn.current = p.turnY;
+    ears.current = step(ears.current, -turnSpeed * 0.18 * motion, 90, 7, dt);
+    tailSwing.current = step(tailSwing.current, -turnSpeed * 0.4 * motion, 60, 5, dt);
+    r.position.x = Math.sin(p.turnY) * 0.07;
+
+    // Small steps while turning: front feet lift in turn, back feet follow.
+    const stepping = Math.min(1, Math.abs(turnSpeed) / 1.2) * motion;
+    const gait = t * 11;
+    if (j.leg_FL_01) j.leg_FL_01.rotation.x = -Math.max(0, Math.sin(gait)) * 0.4 * stepping;
+    if (j.leg_FR_01) j.leg_FR_01.rotation.x = -Math.max(0, Math.sin(gait + Math.PI)) * 0.4 * stepping;
+    if (j.leg_BL_01) j.leg_BL_01.rotation.x = Math.max(0, Math.sin(gait + Math.PI)) * 0.3 * stepping;
+    if (j.leg_BR_01) j.leg_BR_01.rotation.x = Math.max(0, Math.sin(gait)) * 0.3 * stepping;
+
+    // Ears move on their own, slightly out of step, and swing with turns.
     const flapSpeed = joyful ? 7 : busy ? 5 : mood === "alert" ? 3 : 2.2;
     const amp = (mood === "sad" ? 0.05 : 0.2) * motion;
-    if (j.ear_L_01) j.ear_L_01.rotation.y = p.ears + Math.sin(t * flapSpeed) * amp;
-    if (j.ear_R_01) j.ear_R_01.rotation.y = -p.ears - Math.sin(t * flapSpeed * 0.93 + 0.6) * amp;
+    if (j.ear_L_01) j.ear_L_01.rotation.y = p.ears + Math.sin(t * flapSpeed) * amp + ears.current.x;
+    if (j.ear_R_01) j.ear_R_01.rotation.y = -p.ears - Math.sin(t * flapSpeed * 0.93 + 0.6) * amp + ears.current.x;
 
     // Trunk: reach for the pose's point, with a small living sway on top.
     const sway = (mood === "verify" || mood === "think" ? 0.01 : busy ? 0.05 : 0.025) * motion;
     const goal: [number, number] = [p.reachZ + Math.sin(t * (busy ? 6 : 1.3)) * sway, p.reachY + Math.cos(t * 1.1) * sway];
     trunkAngles.current = reachTrunk(goal, TRUNK, trunkAngles.current, 4);
-    trunkChain(rig.current).forEach((joint, i) => {
-      joint.rotation.x = trunkAngles.current[i] ?? 0;
+    // Gripping: the last joints curl under, wrapping the paper.
+    const chain = trunkChain(rig.current);
+    chain.forEach((joint, i) => {
+      const curl = g?.holding && i >= chain.length - 3 ? 0.32 : 0;
+      joint.rotation.x = (trunkAngles.current[i] ?? 0) + curl;
       joint.rotation.z = Math.sin(t * 1.1 + i * 0.4) * 0.02 * motion;
     });
+    if (tip && j.trunk_tip) {
+      r.updateMatrixWorld();
+      j.trunk_tip.getWorldPosition(tip.current);
+    }
 
     // Tail swishes gently, more when happy.
     for (let i = 1; i <= 4; i++) {
       const tail = j[`tail_0${i}` as JointName];
-      if (tail) tail.rotation.y = Math.sin(t * (joyful ? 6 : 1.6) - i * 0.5) * (joyful ? 0.35 : 0.15) * motion;
+      if (tail) tail.rotation.y = Math.sin(t * (joyful ? 6 : 1.6) - i * 0.5) * (joyful ? 0.35 : 0.15) * motion + tailSwing.current.x * (i / 4);
     }
 
     // Eyes look at the pose's point of interest; lids blink on an irregular rhythm.
@@ -212,24 +251,7 @@ function ShapePip({ mood, reducedMotion, gesture }: { mood: Mood; reducedMotion:
   // Each trunk joint holds a tapered piece and the next joint.
   const trunk = (i: number): React.ReactNode =>
     i >= TRUNK.lengths.length ? (
-      <group name="trunk_tip">
-        {/* the file card Pip carries; shown only while a confirmed move is replayed */}
-        <group ref={held} visible={false} position={[0, -0.12, 0.04]} rotation={[0.3, 0, 0.15]}>
-          <mesh material={white}>
-            <boxGeometry args={[0.26, 0.32, 0.015]} />
-          </mesh>
-          <mesh position={[0, 0.1, 0.01]}>
-            <boxGeometry args={[0.18, 0.04, 0.005]} />
-            <meshStandardMaterial color="#0f7b6c" />
-          </mesh>
-          {[0.02, -0.04, -0.1].map((y) => (
-            <mesh key={y} position={[0, y, 0.01]}>
-              <boxGeometry args={[0.18, 0.02, 0.005]} />
-              <meshStandardMaterial color="#c9c9d6" />
-            </mesh>
-          ))}
-        </group>
-      </group>
+      <group name="trunk_tip" />
     ) : (
       <group name={`trunk_0${i + 1}`}>
         <mesh material={skin} position={[0, -TRUNK.lengths[i] / 2, 0]} castShadow>
@@ -361,6 +383,7 @@ export function PipStage({
   reducedMotion = false,
   lowPower = false,
   gesture,
+  desk,
 }: {
   mood: Mood;
   quality: Quality;
@@ -368,6 +391,8 @@ export function PipStage({
   /** Battery saver: Pip always runs at the slow resting pace. */
   lowPower?: boolean;
   gesture?: GestureSource;
+  /** Pip's desk (inbox and folder shelf), shown while a task has files. */
+  desk?: { vis: Vis; now: () => Vis };
 }) {
   const hasModel = useHasModel();
   const [visible, setVisible] = useState(!document.hidden);
@@ -385,6 +410,8 @@ export function PipStage({
     return () => window.clearTimeout(t);
   }, [mood]);
   const hd = quality === "hd";
+  const tip = useRef(new THREE.Vector3());
+  const showDesk = !!desk && desk.vis.task !== null && desk.vis.cards.length > 0 && !hasModel;
   return (
     <Canvas
       // Stop drawing when the window is hidden, so Pip costs nothing in the background,
@@ -404,7 +431,8 @@ export function PipStage({
         <Lightformer form="rect" intensity={1.2} color="#ffd8a8" position={[-4, 1, 2]} scale={[3, 4, 1]} />
         <Lightformer form="ring" intensity={1.5} color="#bfe3ff" position={[4, 2, -2]} scale={2} />
       </Environment>
-      <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} reducedMotion={reducedMotion} gesture={gesture} />}</Suspense>
+      <Suspense fallback={null}>{hasModel ? <ArtistPip mood={mood} /> : <ShapePip mood={mood} reducedMotion={reducedMotion} gesture={gesture} tip={tip} />}</Suspense>
+      {showDesk && desk && <Desk vis={desk.vis} now={desk.now} tip={tip} reducedMotion={reducedMotion} />}
       <ContactShadows position={[0, 0, 0]} opacity={0.45} blur={2.6} scale={6} far={2} resolution={hd ? 1024 : 256} />
       {visible && (resting || lowPower) && <RestTicker />}
     </Canvas>

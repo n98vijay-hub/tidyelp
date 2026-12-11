@@ -86,7 +86,14 @@ pub struct StepRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StepOutcome {
-    Moved { item: i64, journal_entry: i64, to_folder: String },
+    Moved {
+        item: i64,
+        journal_entry: i64,
+        to_folder: String,
+        /// The engine made this folder for the file (Pip may show it being made).
+        #[serde(default)]
+        new_folder: bool,
+    },
     Trashed { item: i64, journal_entry: i64 },
     Skipped { item: i64, reason: String },
     Failed { item: i64, reason: String },
@@ -456,7 +463,7 @@ mod tests {
     }
 
     fn moved(item: i64) -> StepOutcome {
-        StepOutcome::Moved { item, journal_entry: item * 10, to_folder: "Bills".into() }
+        StepOutcome::Moved { item, journal_entry: item * 10, to_folder: "Bills".into(), new_folder: false }
     }
 
     /// One example of every event, for the full table.

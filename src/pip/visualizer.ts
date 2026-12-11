@@ -56,16 +56,18 @@ export type Vis = {
   held: TaskMessage[];
   /** Files put back by an undo, as the engine reported. */
   undo: { restored: number; failed: number } | null;
+  /** Folders the engine reported it made for this task, in order. */
+  madeFolders: string[];
 };
 
-export const emptyVis: Vis = { task: null, cards: [], portals: {}, queue: [], playing: null, carries: 0, streamed: 0, held: [], undo: null };
+export const emptyVis: Vis = { task: null, cards: [], portals: {}, queue: [], playing: null, carries: 0, streamed: 0, held: [], undo: null, madeFolders: [] };
 
 const DONE_EVENTS = new Set(["TASK_VERIFIED", "TASK_SUCCEEDED", "TASK_FAILED", "TASK_CANCELLED"]);
 
 export const busy = (v: Vis) => v.playing !== null || v.queue.length > 0;
 
 /** Where a confirmed outcome sends its card. */
-function destination(o: StepOutcome): string | undefined {
+export function destination(o: StepOutcome): string | undefined {
   if (o.kind === "moved") return o.to_folder.split(/[\\/]/).filter(Boolean).pop() ?? o.to_folder;
   if (o.kind === "trashed") return "Trash";
   return undefined;
@@ -105,7 +107,9 @@ export function receive(v: Vis, m: TaskMessage, now: number, reducedMotion = fal
     if (!known || already) return { vis: v, pass: [m] };
     const motion = motionFor(v, e.outcome, reducedMotion);
     const play: Play = { steps: [{ item: e.outcome.item, outcome: e.outcome }], motion, start: 0, end: 0 };
-    const next = { ...v, queue: [...v.queue, play], carries: v.carries + (motion === "carry" ? 1 : 0) };
+    const made = e.outcome.kind === "moved" && e.outcome.new_folder ? destination(e.outcome) : undefined;
+    const madeFolders = made && !v.madeFolders.includes(made) ? [...v.madeFolders, made] : v.madeFolders;
+    const next = { ...v, queue: [...v.queue, play], carries: v.carries + (motion === "carry" ? 1 : 0), madeFolders };
     return { vis: start(next, now), pass: [m] };
   }
 
@@ -193,4 +197,22 @@ export function inTrunk(v: Vis): { card: Card; others: number } | null {
   if (!p || (p.motion !== "carry" && p.motion !== "stream")) return null;
   const card = v.cards.find((c) => c.item === p.steps[0].item);
   return card ? { card, others: p.steps.length - 1 } : null;
+}
+
+export type ShelfFolder = { name: string; count: number; made: boolean; receiving: boolean };
+export const SHELF_SIZE = 4;
+
+/** The folders on Pip's shelf: ones that received files, plus the one the
+ *  current play is heading to, newest last. "made" only when the engine said
+ *  it created that folder. */
+export function shelf(v: Vis): ShelfFolder[] {
+  const names = Object.keys(v.portals);
+  const heading = (v.playing?.steps ?? []).map((s) => destination(s.outcome)).filter((n): n is string => !!n);
+  for (const n of heading) if (!names.includes(n)) names.push(n);
+  return names.slice(-SHELF_SIZE).map((name) => ({
+    name,
+    count: v.portals[name] ?? 0,
+    made: v.madeFolders.includes(name),
+    receiving: heading.includes(name),
+  }));
 }

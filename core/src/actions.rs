@@ -130,6 +130,8 @@ pub struct Done {
     pub bytes: u64,
     /// A rule Pip offers to make after this filing, for the user to accept or decline.
     pub proposal: Option<Proposal>,
+    /// The destination folder was made for this file.
+    pub new_folder: bool,
 }
 
 /// The filing root a destination is under (the deepest one if they nest).
@@ -213,7 +215,7 @@ pub fn file_item_in(
                 let (recent, rules, declined) = (db.choices().ok()?, db.rules().ok()?, db.declined_rules().ok()?);
                 rules::propose(&recent, &rules, &declined)
             });
-            Ok(Done { entry_id: entry, to: Some(m.to), bytes: item.fp.size, proposal })
+            Ok(Done { entry_id: entry, to: Some(m.to), bytes: item.fp.size, proposal, new_folder: m.new_folder })
         }
         Err(e) => {
             let msg = e.to_string();
