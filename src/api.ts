@@ -55,6 +55,12 @@ export async function scanDownloads(): Promise<OrganizeItem[]> {
 }
 
 /** Files an item. `folder` is a folder inside Documents the user picked instead of Pip's. */
+/** Moves one download (an installer the user is done with) to the Trash. */
+export async function trashDownload(id: number): Promise<Done> {
+  if (inTauri) return invoke("trash_download", { id });
+  return { entry_id: 1, to: null, bytes: 1000, proposal: null };
+}
+
 export async function fileItem(id: number, folder?: string): Promise<Done> {
   if (inTauri) return invoke("file_item", { id, folder: folder ?? null });
   const s = sample.find((x) => x.id === id)!;

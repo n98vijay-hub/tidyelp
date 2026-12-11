@@ -158,6 +158,13 @@ fn file_item(
     result
 }
 
+/// Moves one download the user picked (an installer they're done with) to the
+/// Trash, by scan ID. Journaled, so it shows in "What Pip did".
+#[tauri::command(async)]
+fn trash_download(id: i64, state: tauri::State<Store>) -> Result<actions::Done, String> {
+    actions::trash_download(&*db(&state)?, id, &downloads_dir()?)
+}
+
 /// Checks one download with the computer's antivirus, by scan ID.
 #[tauri::command(async)]
 fn scan_download(id: i64, state: tauri::State<Store>) -> Result<antivirus::ScanResult, String> {
@@ -1075,6 +1082,7 @@ pub fn run() {
             system_status,
             scan_downloads,
             file_item,
+            trash_download,
             scan_download,
             make_plan,
             run_plan,

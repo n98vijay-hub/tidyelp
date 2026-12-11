@@ -94,7 +94,7 @@ pub fn signals_for(name: &str, head: &[u8]) -> Vec<Signal> {
     if runs_code {
         out.push(Signal {
             kind: "runs_code",
-            text: "This type of file runs a program when opened. Only open it if you trust where it came from".into(),
+            text: "Installs or runs a program. Open it only if you trust where it came from".into(),
         });
     } else if let Some(kind) = program_kind(head) {
         out.push(Signal {
