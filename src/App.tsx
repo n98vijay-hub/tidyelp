@@ -5,14 +5,16 @@ import {
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
+  AutopilotFiled, AutopilotStatus, autopilotStatus, onAutopilot, setAutopilotPaused, setRuleAuto,
   PlanView, makePlan, runPlan, undoPlan, cancelPlan, pipContext, PipWindow, getPipWindow, setPipWindow, onPipWindowChanged, showPipNow,
 } from "./api";
 import { allSteps } from "./plan";
+import { ruleLabel } from "./insights";
 import { PlanAsk, PlanPanel } from "./planPanel";
 import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./brain";
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
-import { DownloadsPanel, RulesPanel } from "./filing";
+import { AutopilotPanel, DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
 import { Mood, PipStage } from "./pip/Pip";
@@ -59,6 +61,8 @@ export default function App() {
   const [localAi, setLocalAi] = useState(false);
   const [thinking, setThinking] = useState(false);
   const [rules, setRules] = useState<Rule[]>([]);
+  const [autopilot, setAutopilot] = useState<AutopilotStatus>({ paused: false, left_today: 0, daily_limit: 50, waiting: [], watching: true });
+  const [autoFiled, setAutoFiled] = useState<AutopilotFiled[]>([]);
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [diskDays, setDiskDays] = useState<DiskDay[]>([]);
   const [care, setCare] = useState<CareReport | null>(null);
@@ -150,10 +154,25 @@ export default function App() {
       else say(`I noticed ${n === 1 ? "a new download" : `${n} new downloads`}. Tap "Tidy my downloads" to see where they'd go.`);
     }).then((f) => (gone ? f() : (stop = f)));
     onPipWindowChanged(setPipWin).then((f) => (gone ? f() : (stopPip = f)));
+    autopilotStatus().then(setAutopilot).catch(() => {});
+    let stopAuto: (() => void) | undefined;
+    onAutopilot(
+      (f) => {
+        setAutoFiled((xs) => [f, ...xs.filter((x) => x.batch !== f.batch)].slice(0, 5));
+        say(`I filed ${f.file_name} into ${f.destination} by your automatic rule. You can undo it under Autopilot.`, "happy");
+        autopilotStatus().then(setAutopilot).catch(() => {});
+        refreshHistory();
+      },
+      () => {
+        autopilotStatus().then(setAutopilot).catch(() => {});
+        say("A new download matches one of your automatic rules. I'll file it in a minute. You can pause me under Autopilot.");
+      },
+    ).then((f) => (gone ? f() : (stopAuto = f)));
     return () => {
       gone = true;
       stop?.();
       stopPip?.();
+      stopAuto?.();
     };
   }, []);
 
@@ -342,7 +361,7 @@ export default function App() {
     try {
       setRules(await saveRule(p.kind, p.value, p.folder));
       setProposal(null);
-      say(`Got it. From now on I'll suggest Documents/${p.folder} for those. You can change it under Your filing rules.`, "happy");
+      say(`Got it. From now on I'll suggest Documents/${p.folder} for those. You can change it under Your filing rules, or tick "Let Pip do this automatically" there to have me file them on my own.`, "happy");
     } catch (e) {
       say(String(e));
     }
@@ -364,6 +383,47 @@ export default function App() {
     } catch (e) {
       say(String(e));
       return false;
+    }
+  }
+
+  // Count down while downloads wait for Autopilot.
+  useEffect(() => {
+    if (autopilot.waiting.length === 0) return;
+    const t = setTimeout(() => autopilotStatus().then(setAutopilot).catch(() => {}), 3000);
+    return () => clearTimeout(t);
+  }, [autopilot]);
+
+  async function changeRuleAuto(id: number, auto: boolean) {
+    try {
+      setRules(await setRuleAuto(id, auto));
+      setAutopilot(await autopilotStatus());
+      const r = rules.find((x) => x.id === id);
+      if (auto && r) say(`OK. From now on I'll file new ${ruleLabel(r.kind, r.value).toLowerCase()} into Documents/${r.folder} on my own, a minute after they download. You can undo any of them.`, "happy");
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function pauseAutopilot(paused: boolean) {
+    try {
+      await setAutopilotPaused(paused);
+      setAutopilot(await autopilotStatus());
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function undoAutoFiled(f: AutopilotFiled) {
+    setBusy(true);
+    try {
+      const r = await undoPlan(f.batch);
+      setAutoFiled((xs) => xs.filter((x) => x.batch !== f.batch));
+      say(r.failed.length ? `I couldn't put ${f.file_name} back: ${r.failed[0][1]}` : `Done: ${f.file_name} is back in Downloads.`);
+      refreshHistory();
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -684,7 +744,16 @@ export default function App() {
           <StorageHistoryPanel days={diskDays} />
           <CarePanel report={care} onRefresh={loadCare} />
 
-          <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} />
+          <AutopilotPanel
+            status={autopilot}
+            recent={autoFiled}
+            autoRules={rules.filter((r) => r.auto).length}
+            onPause={pauseAutopilot}
+            onUndo={undoAutoFiled}
+            busy={busy}
+          />
+
+          <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} onAuto={changeRuleAuto} />
 
           <HistoryPanel entries={entries} onUndo={undoOne} busy={busy} />
 

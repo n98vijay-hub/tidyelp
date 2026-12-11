@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn rules_come_after_private_checks() {
         let d = tempfile::tempdir().unwrap();
-        let rules = vec![Rule { id: 1, kind: Match::Extension, value: "txt".into(), folder: "Notes".into(), created_at: 0 }];
+        let rules = vec![Rule { id: 1, kind: Match::Extension, value: "txt".into(), folder: "Notes".into(), created_at: 0, auto: false }];
         let note = touch(d.path(), "todo.txt", "buy milk");
         let id = touch(d.path(), "id.txt", "SSN 123-45-6789");
         assert_eq!(classify(&note, &rules).destination, "Notes");

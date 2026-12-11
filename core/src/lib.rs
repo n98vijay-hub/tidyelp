@@ -21,3 +21,4 @@ pub mod planner;
 pub mod context;
 pub mod tasks;
 pub mod care;
+pub mod autopilot;

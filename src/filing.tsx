@@ -1,5 +1,5 @@
 import { FormEvent, useState } from "react";
-import { OrganizeItem, Proposal, Rule, RuleKind } from "./api";
+import { AutopilotFiled, AutopilotStatus, OrganizeItem, Proposal, Rule, RuleKind } from "./api";
 import { proposalText, ruleLabel } from "./insights";
 
 /** "Documents/Finance/Taxes" -> ["Documents", "Finance/Taxes"] */
@@ -112,6 +112,7 @@ export function RulesPanel(props: {
   rules: Rule[];
   onSave: (kind: RuleKind, value: string, folder: string) => Promise<boolean>;
   onDelete: (id: number) => void;
+  onAuto: (id: number, auto: boolean) => void;
 }) {
   const [kind, setKind] = useState<RuleKind>("extension");
   const [value, setValue] = useState("");
@@ -130,8 +131,8 @@ export function RulesPanel(props: {
     <div className="card">
       <h2>Your filing rules</h2>
       <p className="hint">
-        Rules decide where Pip suggests filing new downloads. Private documents always go to a private folder first. Pip
-        only suggests: nothing moves until you approve it.
+        Rules decide where Pip suggests filing new downloads. Private documents always go to a private folder first.
+        Nothing moves until you approve it, unless you tick "Let Pip do this automatically" on a rule.
       </p>
       {props.rules.length === 0 ? (
         <p className="hint">No rules yet.</p>
@@ -142,6 +143,10 @@ export function RulesPanel(props: {
               <div>
                 <strong>{ruleLabel(r.kind, r.value)}</strong>
                 <span>go to Documents/{r.folder}</span>
+                <label className="auto-toggle">
+                  <input type="checkbox" checked={r.auto} onChange={(e) => props.onAuto(r.id, e.target.checked)} />
+                  Let Pip do this automatically
+                </label>
               </div>
               <button type="button" className="link" onClick={() => props.onDelete(r.id)}>
                 Delete
@@ -170,6 +175,65 @@ export function RulesPanel(props: {
           Add rule
         </button>
       </form>
+    </div>
+  );
+}
+
+/** Autopilot: what Pip will file on its own soon, what it just filed (with
+ *  Undo), the daily allowance and the pause switch. */
+export function AutopilotPanel(props: {
+  status: AutopilotStatus;
+  recent: AutopilotFiled[];
+  autoRules: number;
+  onPause: (paused: boolean) => void;
+  onUndo: (f: AutopilotFiled) => void;
+  busy: boolean;
+}) {
+  const { status, recent } = props;
+  if (props.autoRules === 0 && recent.length === 0) return null;
+  return (
+    <div className="card">
+      <h2>Autopilot</h2>
+      <p className="hint">
+        Pip files new downloads on its own only for rules you set to automatic, a minute after they finish. It never
+        moves private files, programs, scripts or anything with a warning sign, and only files into Documents. Every
+        move can be undone.
+      </p>
+      {!status.watching && <p className="hint">Turn on "Watch my Downloads folder" for Autopilot to work.</p>}
+      <label className="row">
+        <input type="checkbox" checked={status.paused} onChange={(e) => props.onPause(e.target.checked)} />
+        Pause Autopilot
+      </label>
+      <p className="hint">
+        {status.left_today} of {status.daily_limit} automatic moves left in the last 24 hours.
+      </p>
+      {status.waiting.length > 0 && (
+        <ul className="list" aria-label="Filing soon">
+          {status.waiting.map(([name, secs]) => (
+            <li key={name}>
+              <div>
+                <strong>{name}</strong>
+                <span>Pip files this in {secs < 5 ? "a moment" : `${secs} seconds`}</span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {recent.length > 0 && (
+        <ul className="list" aria-label="Filed automatically">
+          {recent.map((f) => (
+            <li key={f.batch}>
+              <div>
+                <strong>{f.file_name}</strong>
+                <span>filed into {f.destination}</span>
+              </div>
+              <button type="button" className="link" disabled={props.busy} onClick={() => props.onUndo(f)}>
+                Undo
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

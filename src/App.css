@@ -123,3 +123,4 @@ button, input, select { font: inherit; }
 @media (prefers-reduced-motion: reduce) { .filecard, .portal, .taskboard .more { animation: none; } }
 .folder-label { background: rgba(255,255,255,0.92); border-radius: 8px; padding: 1px 6px; font-size: 11px; font-weight: 600; color: #3d3226; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,0.15); }
 .folder-label span { color: #0f7b6c; }
+.auto-toggle { display: flex; gap: 6px; align-items: center; font-size: 13px; color: #0f7b6c; margin-top: 4px; }

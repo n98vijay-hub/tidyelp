@@ -16,7 +16,7 @@ export type OrganizeItem = {
 };
 export type Signal = { kind: string; text: string };
 export type RuleKind = "extension" | "name_contains";
-export type Rule = { id: number; kind: RuleKind; value: string; folder: string; created_at: number };
+export type Rule = { id: number; kind: RuleKind; value: string; folder: string; created_at: number; /** Pip files matches on its own (Autopilot). */ auto: boolean };
 export type Proposal = { kind: RuleKind; value: string; folder: string; times: number };
 export type Done = { entry_id: number; to: string | null; bytes: number; proposal: Proposal | null };
 export type Undone = { restored_to: string | null; how_to: string | null };
@@ -74,12 +74,48 @@ export async function listRules(): Promise<Rule[]> {
 
 export async function saveRule(kind: RuleKind, value: string, folder: string): Promise<Rule[]> {
   if (inTauri) return invoke("save_rule", { kind, value, folder });
-  return (sampleRules = [...sampleRules, { id: Date.now(), kind, value, folder, created_at: Date.now() / 1000 }]);
+  return (sampleRules = [...sampleRules, { id: Date.now(), kind, value, folder, created_at: Date.now() / 1000, auto: false }]);
 }
 
 export async function deleteRule(id: number): Promise<Rule[]> {
   if (inTauri) return invoke("delete_rule", { id });
   return (sampleRules = sampleRules.filter((r) => r.id !== id));
+}
+
+/** Lets a rule file matching downloads on its own, or stops it. */
+export async function setRuleAuto(id: number, auto: boolean): Promise<Rule[]> {
+  if (inTauri) return invoke("set_rule_auto", { id, auto });
+  return (sampleRules = sampleRules.map((r) => (r.id === id ? { ...r, auto } : r)));
+}
+
+export type AutopilotStatus = {
+  paused: boolean;
+  left_today: number;
+  daily_limit: number;
+  /** [file name, seconds until Pip files it] */
+  waiting: [string, number][];
+  watching: boolean;
+};
+
+export async function autopilotStatus(): Promise<AutopilotStatus> {
+  return inTauri ? invoke("autopilot_status") : { paused: false, left_today: 50, daily_limit: 50, waiting: [], watching: true };
+}
+
+export async function setAutopilotPaused(paused: boolean): Promise<void> {
+  if (inTauri) await invoke("set_autopilot_paused", { paused });
+}
+
+/** A download Autopilot filed. Undo with undoPlan(batch). */
+export type AutopilotFiled = { file_name: string; destination: string; rule_id: number; item: number; batch: number };
+
+export async function onAutopilot(filed: (f: AutopilotFiled) => void, waiting: () => void): Promise<() => void> {
+  if (!inTauri) return () => {};
+  const a = await listen<AutopilotFiled>("autopilot-filed", (e) => filed(e.payload));
+  const b = await listen<number>("autopilot-waiting", () => waiting());
+  return () => {
+    a();
+    b();
+  };
 }
 
 export async function declineRule(p: Proposal): Promise<void> {

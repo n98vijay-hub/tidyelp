@@ -47,6 +47,8 @@ pub struct Rule {
     /// Folder inside Documents, "/"-separated: "Hobbies/3D prints".
     pub folder: String,
     pub created_at: i64,
+    /// The user let this rule file matching downloads on its own (Autopilot).
+    pub auto: bool,
 }
 
 /// A rule Pip offers to make. Accepting stores it; declining stops the offer.
@@ -162,6 +164,7 @@ mod tests {
             value: value.into(),
             folder: folder.into(),
             created_at: 0,
+            auto: false,
         }
     }
 
