@@ -1,4 +1,5 @@
 // Wording for the "Looking ahead" panel. Kept apart from React so it can be tested.
+import { friendlyAppName } from "./appName";
 import type { CareReport, CrashCount, Growing, StartupItem } from "./api";
 /** Matches care::MIN_DAYS in the Rust core. */
 export const MIN_FORECAST_DAYS = 7;
@@ -23,7 +24,7 @@ function duration(minutes: number): string {
 }
 
 export function growingText(g: Growing): string {
-  return `${g.name} went from ${mb(g.from_mb)} to ${mb(g.to_mb)} of memory over ${duration(g.minutes)}. Restarting it usually gives the memory back.`;
+  return `${friendlyAppName(g.name)} went from ${mb(g.from_mb)} to ${mb(g.to_mb)} of memory over ${duration(g.minutes)}. Restarting it usually gives the memory back.`;
 }
 
 export function startupSummary(items: StartupItem[]): string {

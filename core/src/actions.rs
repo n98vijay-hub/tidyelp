@@ -223,6 +223,36 @@ pub fn file_item_in(
     }
 }
 
+/// Sends one download from the latest Downloads scan to the Trash, after the
+/// user asked for it (used for installers they no longer need). Checks it is
+/// the file the scan saw and still directly in `downloads`, and journals it
+/// so it can be restored from "What Pip did".
+pub fn trash_download(db: &Db, id: i64, downloads: &Path) -> Result<Done> {
+    let item = db
+        .item(id, "organize")
+        .map_err(db_err)?
+        .ok_or("That item is from an old scan. Scan again first.")?;
+    if item.path.parent() != Some(downloads) {
+        return Err("Pip only removes things from your Downloads folder".into());
+    }
+    let roots = [downloads.to_path_buf()];
+    safefs::verify(&item.path, &roots, item.fp).map_err(|e| e.to_string())?;
+    let batch = db.new_batch().map_err(db_err)?;
+    let entry = db.begin(batch, Op::Trash, &item.path, None, item.fp).map_err(db_err)?;
+    match safefs::trash(&item.path, &roots, item.fp).and_then(|()| safefs::confirm_trashed(&item.path)) {
+        Ok(()) => {
+            db.finish(entry, None).map_err(db_err)?;
+            db.remove_item(id).map_err(db_err)?;
+            Ok(Done { entry_id: entry, to: None, bytes: item.fp.size, proposal: None })
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            db.fail(entry, &msg).map_err(db_err)?;
+            Err(msg)
+        }
+    }
+}
+
 // ---------- freeing space ----------
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -744,6 +774,33 @@ mod tests {
         for name in ["a.stl", "b.stl", "c.txt"] {
             assert!(s.downloads.join(name).exists(), "{name} is back");
         }
+    }
+
+    #[test]
+    fn an_installer_can_go_to_the_trash_and_be_journaled() {
+        let s = setup();
+        fs::write(s.downloads.join("setup.exe"), "MZ installer").unwrap();
+        fs::write(s.downloads.join("keep.txt"), "x").unwrap();
+        let items = register_organize(&s.db, &organizer::scan(&s.downloads, &[]).unwrap(), &s.roots).unwrap();
+        let exe = items.iter().find(|i| i.file_name == "setup.exe").unwrap();
+        let done = trash_download(&s.db, exe.id, &s.downloads).unwrap();
+        assert!(!s.downloads.join("setup.exe").exists());
+        assert!(s.downloads.join("keep.txt").exists());
+        let h = s.db.history(10).unwrap();
+        assert_eq!((h.len(), h[0].id, h[0].op.as_str()), (1, done.entry_id, "trash"));
+        // The same scan ID can't be used twice.
+        assert!(trash_download(&s.db, exe.id, &s.downloads).is_err());
+    }
+
+    #[test]
+    fn trashing_refuses_changed_files() {
+        let s = setup();
+        let p = s.downloads.join("setup.exe");
+        fs::write(&p, "one").unwrap();
+        let items = register_organize(&s.db, &organizer::scan(&s.downloads, &[]).unwrap(), &s.roots).unwrap();
+        fs::write(&p, "something else entirely").unwrap();
+        assert!(trash_download(&s.db, items[0].id, &s.downloads).is_err());
+        assert!(p.exists());
     }
 
     #[test]
