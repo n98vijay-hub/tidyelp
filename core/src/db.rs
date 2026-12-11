@@ -92,6 +92,10 @@ const MIGRATIONS: &[&str] = &[
         free_gb REAL NOT NULL,
         PRIMARY KEY(day, mount)
     );",
+    // 3: Autopilot. A rule can be allowed to file on its own (off unless the
+    // user turns it on), and the journal says which moves Autopilot made.
+    "ALTER TABLE rules ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE journal ADD COLUMN source TEXT;",
 ];
 
 pub fn now() -> i64 {
@@ -257,6 +261,34 @@ impl Db {
             .optional()
     }
 
+    /// Marks every entry of a batch as made by `source` (e.g. "autopilot").
+    pub fn set_batch_source(&self, batch: i64, source: &str) -> Result<()> {
+        self.conn.execute("UPDATE journal SET source = ?2 WHERE batch = ?1", params![batch, source])?;
+        Ok(())
+    }
+
+    /// Moves made by `source` since `since` (seconds), undone ones included,
+    /// so undoing doesn't give Autopilot more moves.
+    pub fn moves_by_since(&self, source: &str, since: i64) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM journal WHERE source = ?1 AND op = 'move' AND status IN ('done', 'undone') AND created_at >= ?2",
+            params![source, since],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// True if a move by `source` from `src` was undone: the user put that
+    /// file back, so `source` must leave it alone.
+    pub fn undone_by_user(&self, source: &str, src: &Path) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM journal WHERE source = ?1 AND src = ?2 AND status = 'undone'",
+            params![source, src.to_string_lossy()],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Newest first.
     pub fn history(&self, limit: u32) -> Result<Vec<Entry>> {
         let mut st = self
@@ -365,15 +397,15 @@ impl Db {
     // ---- filing rules and learning ----
 
     pub fn rules(&self) -> Result<Vec<Rule>> {
-        let mut st = self.conn.prepare("SELECT id, kind, value, folder, created_at FROM rules ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT id, kind, value, folder, created_at, auto FROM rules ORDER BY id")?;
         let rows = st.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, value, folder, created_at) = row?;
+            let (id, kind, value, folder, created_at, auto) = row?;
             if let Some(kind) = Match::parse(&kind) {
-                out.push(Rule { id, kind, value, folder, created_at });
+                out.push(Rule { id, kind, value, folder, created_at, auto: auto != 0 });
             }
         }
         Ok(out)
@@ -388,6 +420,14 @@ impl Db {
             params![kind.as_str(), value, folder, now()],
         )?;
         Ok(())
+    }
+
+    /// Lets a rule file matching downloads on its own (Autopilot), or stops it.
+    /// Changing a rule's folder keeps this setting; it is never turned on
+    /// except by this call.
+    pub fn set_rule_auto(&self, id: i64, auto: bool) -> Result<bool> {
+        let n = self.conn.execute("UPDATE rules SET auto = ?2 WHERE id = ?1", params![id, auto as i64])?;
+        Ok(n > 0)
     }
 
     pub fn delete_rule(&self, id: i64) -> Result<()> {
@@ -521,7 +561,7 @@ impl Item {
 }
 
 const ENTRY_SELECT: &str =
-    "SELECT id, batch, created_at, op, src, dst, size, mtime_ns, status, detail, undone_at FROM journal";
+    "SELECT id, batch, created_at, op, src, dst, size, mtime_ns, status, detail, undone_at, source FROM journal";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
@@ -538,6 +578,8 @@ pub struct Entry {
     pub status: String,
     pub detail: Option<String>,
     pub undone_at: Option<i64>,
+    /// Who made the move when it wasn't the user directly: "autopilot".
+    pub source: Option<String>,
 }
 
 impl Entry {
@@ -554,6 +596,7 @@ impl Entry {
             status: r.get(8)?,
             detail: r.get(9)?,
             undone_at: r.get(10)?,
+            source: r.get(11)?,
         })
     }
 

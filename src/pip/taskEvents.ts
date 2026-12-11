@@ -17,7 +17,7 @@ export type StepOutcome =
   | { kind: "failed"; item: number; reason: string };
 
 export type TaskEvent =
-  | { type: "TASK_DISCOVERED"; kind: string; source: "user" | "watcher" | "schedule" }
+  | { type: "TASK_DISCOVERED"; kind: string; source: "user" | "watcher" | "schedule" | "autopilot" }
   | { type: "TASK_UNDERSTOOD"; summary: string }
   | { type: "TASK_PLANNED"; steps: StepRef[] }
   | { type: "APPROVAL_REQUIRED"; approval: number; steps: StepRef[] }

@@ -14,7 +14,7 @@ use tidyelp_core::rules::{self, Match, Rule};
 use tidyelp_core::planner::{self, Plan, PlanInput};
 use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
 use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, TaskHub, TaskId, TaskKind, TaskMessage};
-use tidyelp_core::{antivirus, brain, cloud, context, digest, organizer, problems, storage, system, watch};
+use tidyelp_core::{antivirus, autopilot, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 mod pipwin;
 mod power;
@@ -57,7 +57,12 @@ fn folder_of(p: &std::path::Path) -> String {
 /// and returns it ready for progress. The click is the approval; the hub
 /// still binds it to exactly these steps.
 fn approved_task(t: &mut Tasks, kind: TaskKind, summary: &str, steps: Vec<StepRef>) -> Result<TaskId, String> {
-    let task = t.hub.discover(kind, Source::User);
+    approved_task_from(t, kind, Source::User, summary, steps)
+}
+
+/// Same, for work approved ahead of time: a rule the user set to automatic.
+fn approved_task_from(t: &mut Tasks, kind: TaskKind, source: Source, summary: &str, steps: Vec<StepRef>) -> Result<TaskId, String> {
+    let task = t.hub.discover(kind, source);
     t.hub.understood(task, summary)?;
     t.hub.planned(task, steps.clone())?;
     let ids: Vec<i64> = steps.iter().map(|s| s.item).collect();
@@ -398,6 +403,61 @@ fn delete_rule(id: i64, state: tauri::State<Store>) -> Result<Vec<Rule>, String>
     let store = db(&state)?;
     store.delete_rule(id).map_err(|e| e.to_string())?;
     store.rules().map_err(|e| e.to_string())
+}
+
+/// Lets a rule file matching downloads on its own, or stops it. Only the
+/// user's click in the main window calls this.
+#[tauri::command(async)]
+/// Files already waiting are checked again when due, so turning it off stops them too.
+fn set_rule_auto(id: i64, auto: bool, state: tauri::State<Store>) -> Result<Vec<Rule>, String> {
+    let store = db(&state)?;
+    if !store.set_rule_auto(id, auto).map_err(|e| e.to_string())? {
+        return Err("That rule doesn't exist any more".into());
+    }
+    store.rules().map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct AutopilotStatus {
+    paused: bool,
+    left_today: usize,
+    daily_limit: usize,
+    /// Files Pip will file soon, with seconds left.
+    waiting: Vec<(String, i64)>,
+    /// Autopilot needs the Downloads watcher.
+    watching: bool,
+}
+
+#[tauri::command(async)]
+fn autopilot_status(
+    state: tauri::State<Store>,
+    ap: tauri::State<AutopilotState>,
+    digest_state: tauri::State<DigestSettings>,
+) -> Result<AutopilotStatus, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    let waiting = ap
+        .0
+        .lock()
+        .map(|q| q.waiting().into_iter().map(|(p, t)| (file_name_of(&p), (t - now).max(0))).collect())
+        .unwrap_or_default();
+    let watching = digest_state.0.lock().map(|s| s.watch_downloads).unwrap_or(false);
+    Ok(AutopilotStatus {
+        paused: autopilot::paused(&store),
+        left_today: autopilot::left_today(&store, now),
+        daily_limit: autopilot::DAILY_LIMIT,
+        waiting,
+        watching,
+    })
+}
+
+#[tauri::command(async)]
+fn set_autopilot_paused(paused: bool, state: tauri::State<Store>, ap: tauri::State<AutopilotState>) -> Result<(), String> {
+    db(&state)?.set_pref(autopilot::PAUSED_PREF, paused.then_some("1")).map_err(|e| e.to_string())?;
+    if paused && let Ok(mut q) = ap.0.lock() {
+        q.clear();
+    }
+    Ok(())
 }
 
 /// The user said no to a rule Pip offered; Pip won't offer it again.
@@ -829,8 +889,87 @@ fn download_alert(ready: &[PathBuf], rules: &[Rule]) -> (String, String) {
     (format!("New download: {name}"), format!("Pip suggests {}. Nothing moves until you say so.", s.destination))
 }
 
+/// Downloads waiting their minute before Autopilot files them.
+struct AutopilotState(Mutex<autopilot::Queue>);
+
+/// Splits new downloads into those an automatic rule will file (with where)
+/// and the rest, which wait for the user as before.
+fn autopilot_split(app: &tauri::AppHandle, ready: &[PathBuf]) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {
+    let (rules, paused, undone) = match app.state::<Store>().0.lock() {
+        Ok(d) => (
+            d.rules().unwrap_or_default(),
+            autopilot::paused(&d),
+            ready.iter().map(|p| autopilot::was_undone(&d, p)).collect::<Vec<_>>(),
+        ),
+        Err(_) => return (Vec::new(), ready.to_vec()),
+    };
+    let mut auto = Vec::new();
+    let mut manual = Vec::new();
+    for (p, undone) in ready.iter().zip(undone) {
+        let s = organizer::classify(p, &rules);
+        let ok = !paused && !undone && autopilot::decide(&s, &rules, &tidyelp_core::guardian::signals(p)).is_ok();
+        if ok {
+            auto.push((p.clone(), s.destination));
+        } else {
+            manual.push(p.clone());
+        }
+    }
+    (auto, manual)
+}
+
+/// Files the downloads whose minute is up, each checked again first.
+fn run_autopilot(app: &tauri::AppHandle, quiet: bool) {
+    let now = tidyelp_core::db::now();
+    let due = app.state::<AutopilotState>().0.lock().map(|mut q| q.take_due(now)).unwrap_or_default();
+    if due.is_empty() {
+        return;
+    }
+    let (Ok(downloads), Ok(roots)) = (downloads_dir(), filing_roots()) else {
+        return;
+    };
+    for path in due {
+        let result = match app.state::<Store>().0.lock() {
+            Ok(d) => autopilot::file_one(&d, &path, &downloads, &roots, now),
+            Err(_) => return,
+        };
+        let filed = match result {
+            Ok(Ok(f)) => f,
+            // Left for the user (paused, rule turned off, file changed...) or failed: nothing moved.
+            Ok(Err(_)) | Err(_) => continue,
+        };
+        if let Ok(mut t) = app.state::<TaskState>().0.lock() {
+            let step = StepRef { item: filed.item, name: filed.file_name.clone() };
+            if let Ok(task) =
+                approved_task_from(&mut t, TaskKind::FileDownloads, Source::Autopilot, "File a download by your automatic rule", vec![step])
+            {
+                let _ = t.hub.progress(
+                    task,
+                    StepOutcome::Moved {
+                        item: filed.item,
+                        journal_entry: filed.done.entry_id,
+                        to_folder: filed.done.to.as_deref().map(folder_of).unwrap_or_default(),
+                        new_folder: filed.done.new_folder,
+                    },
+                );
+                let _ = t.hub.finish(task, Some(filed.batch));
+                t.by_batch.insert(filed.batch, task);
+            }
+        }
+        let _ = app.emit("autopilot-filed", &filed);
+        if !quiet {
+            let _ = app
+                .notification()
+                .builder()
+                .title(format!("Pip filed {}", filed.file_name))
+                .body(format!("Into {} by your automatic rule. Open Tidyelp to undo it.", filed.destination))
+                .show();
+        }
+    }
+}
+
 /// Checks Downloads every few seconds. Tells the interface and, outside quiet
-/// hours, shows a notification. It never moves anything.
+/// hours, shows a notification. It moves nothing itself: only Autopilot does,
+/// for rules the user set to automatic, after a minute's wait.
 fn start_watcher(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut tracker = watch::Tracker::default();
@@ -846,17 +985,39 @@ fn start_watcher(app: tauri::AppHandle) {
                     let ready = tracker.observe(listing);
                     if !ready.is_empty() {
                         let _ = app.emit("downloads-changed", ready.len());
+                        let (auto, manual) = autopilot_split(&app, &ready);
+                        if !auto.is_empty() {
+                            let paths: Vec<PathBuf> = auto.iter().map(|(p, _)| p.clone()).collect();
+                            if let Ok(mut q) = app.state::<AutopilotState>().0.lock() {
+                                q.add(&paths, tidyelp_core::db::now());
+                            }
+                            let _ = app.emit("autopilot-waiting", paths.len());
+                        }
                         let paused = PAUSED_UNTIL.load(Ordering::Relaxed) > tidyelp_core::db::now();
                         if !quiet && !paused {
-                            let rules = app.state::<Store>().0.lock().ok().and_then(|d| d.rules().ok()).unwrap_or_default();
-                            let (title, body) = download_alert(&ready, &rules);
-                            let _ = app.notification().builder().title(title).body(body).show();
+                            if let Some((p, dest)) = auto.first() {
+                                let (title, body) = if auto.len() > 1 {
+                                    (format!("Pip will file {} downloads", auto.len()), "In a minute, by your automatic rules. Open Tidyelp to pause.".to_string())
+                                } else {
+                                    (format!("Pip will file {}", file_name_of(p)), format!("Into Documents/{dest} in a minute, by your automatic rule. Open Tidyelp to pause."))
+                                };
+                                let _ = app.notification().builder().title(title).body(body).show();
+                            }
+                            if !manual.is_empty() {
+                                let rules = app.state::<Store>().0.lock().ok().and_then(|d| d.rules().ok()).unwrap_or_default();
+                                let (title, body) = download_alert(&manual, &rules);
+                                let _ = app.notification().builder().title(title).body(body).show();
+                            }
                         }
                     }
                 }
+                run_autopilot(&app, quiet);
             } else {
                 // Start fresh when watching is turned back on, so old files aren't announced.
                 tracker = watch::Tracker::default();
+                if let Ok(mut q) = app.state::<AutopilotState>().0.lock() {
+                    q.clear();
+                }
             }
             std::thread::sleep(WATCH_EVERY);
         }
@@ -1043,6 +1204,7 @@ pub fn run() {
             app.manage(Store(Mutex::new(store)));
             app.manage(DigestSettings(Mutex::new(settings)));
             app.manage(PlanState(Mutex::new(None)));
+            app.manage(AutopilotState(Mutex::new(autopilot::Queue::default())));
             app.manage(TaskState(Mutex::new(Tasks {
                 hub: TaskHub::new(WindowSink(handle.clone())),
                 by_batch: std::collections::HashMap::new(),
@@ -1084,6 +1246,9 @@ pub fn run() {
             list_rules,
             save_rule,
             delete_rule,
+            set_rule_auto,
+            autopilot_status,
+            set_autopilot_paused,
             decline_rule,
             disk_history,
             care_report,
