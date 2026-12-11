@@ -171,6 +171,8 @@ pub struct Moved {
     pub to: PathBuf,
     /// True if the file crossed drives (copied, checked, original removed).
     pub copied: bool,
+    /// True if the destination folder didn't exist and was made for this file.
+    pub new_folder: bool,
 }
 
 /// Moves a plain file into `dir`, keeping its name or adding " (2)" and so
@@ -185,13 +187,14 @@ pub fn move_into(src: &Path, dir: &Path, expected: Fingerprint) -> Result<Moved,
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| SafeError::NotRegularFile(src.to_path_buf()))?;
+    let new_folder = !dir.is_dir();
     fs::create_dir_all(dir)?;
     for n in 1..10_000 {
         let to = candidate(dir, file_name, n);
         match rename_no_replace(src, &to) {
-            Ok(()) => return Ok(Moved { to, copied: false }),
+            Ok(()) => return Ok(Moved { to, copied: false, new_folder }),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) if needs_copy(&e) => return copy_across(src, dir, file_name, expected),
+            Err(e) if needs_copy(&e) => return copy_across(src, dir, file_name, expected).map(|m| Moved { new_folder, ..m }),
             Err(e) => return Err(e.into()),
         }
     }
@@ -285,7 +288,7 @@ fn copy_across(src: &Path, dir: &Path, file_name: &str, expected: Fingerprint) -
             match rename_no_replace(&tmp, &to) {
                 Ok(()) => {
                     fs::remove_file(src)?;
-                    return Ok(Moved { to, copied: true });
+                    return Ok(Moved { to, copied: true, new_folder: false });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -351,6 +354,17 @@ mod tests {
         fs::write(&p, body).unwrap();
         let fp = fingerprint(&fs::metadata(&p).unwrap());
         (p, fp)
+    }
+
+    #[test]
+    fn says_when_it_made_the_folder() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let bills = dst.path().join("Finance/Bills");
+        let (a, fa) = write(src.path(), "a.txt", "a");
+        assert!(move_into(&a, &bills, fa).unwrap().new_folder);
+        let (b, fb) = write(src.path(), "b.txt", "b");
+        assert!(!move_into(&b, &bills, fb).unwrap().new_folder);
     }
 
     #[test]

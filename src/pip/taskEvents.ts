@@ -11,7 +11,7 @@ export type TaskState =
 export type StepRef = { item: number; name: string };
 
 export type StepOutcome =
-  | { kind: "moved"; item: number; journal_entry: number; to_folder: string }
+  | { kind: "moved"; item: number; journal_entry: number; to_folder: string; new_folder?: boolean }
   | { kind: "trashed"; item: number; journal_entry: number }
   | { kind: "skipped"; item: number; reason: string }
   | { kind: "failed"; item: number; reason: string };

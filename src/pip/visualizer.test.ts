@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StepOutcome, TaskEvent, TaskMessage } from "./taskEvents";
-import { advance, busy, CARRY_MS, emptyVis, FULL_CARRIES, inTrunk, lineup, receive, STREAM_BUDGET_MS, Vis } from "./visualizer";
+import { advance, busy, CARRY_MS, emptyVis, FULL_CARRIES, inTrunk, lineup, receive, shelf, STREAM_BUDGET_MS, Vis } from "./visualizer";
 
 const msg = (event: TaskEvent, task = 1): TaskMessage => ({ task, state: "WORKING", event });
 const granted = (n: number, task = 1) =>
@@ -131,5 +131,17 @@ describe("task visualizer", () => {
     const l = lineup(v);
     expect(l.shown.length).toBe(6);
     expect(l.more).toBe(14);
+  });
+
+  it("puts the folder on the shelf as Pip heads to it, and marks it made only when the engine says so", () => {
+    let { v } = feed(emptyVis, [granted(2)], 0);
+    ({ v } = feed(v, [progress({ kind: "moved", item: 1, journal_entry: 1, to_folder: "/d/Bills", new_folder: true }, 1, 2)], 0));
+    expect(shelf(v)).toEqual([{ name: "Bills", count: 0, made: true, receiving: true }]);
+    ({ v } = drain(v, 0));
+    ({ v } = feed(v, [progress({ kind: "moved", item: 2, journal_entry: 2, to_folder: "/d/Taxes" }, 2, 2)], 0));
+    expect(shelf(v)).toEqual([
+      { name: "Bills", count: 1, made: true, receiving: false },
+      { name: "Taxes", count: 0, made: false, receiving: true },
+    ]);
   });
 });
