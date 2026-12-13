@@ -245,7 +245,7 @@ pub fn trash_download(db: &Db, id: i64, downloads: &Path) -> Result<Done> {
         Ok(()) => {
             db.finish(entry, None).map_err(db_err)?;
             db.remove_item(id).map_err(db_err)?;
-            Ok(Done { entry_id: entry, to: None, bytes: item.fp.size, proposal: None })
+            Ok(Done { entry_id: entry, to: None, bytes: item.fp.size, proposal: None, new_folder: false })
         }
         Err(e) => {
             let msg = e.to_string();
