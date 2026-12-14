@@ -201,6 +201,35 @@ export async function undoEntry(id: number): Promise<Undone> {
   return { restored_to: "/Downloads", how_to: null };
 }
 
+/** One line of Pip's diary (the activity log). */
+export type Activity = {
+  id: number;
+  at: number;
+  kind: "did" | "held" | "would_have" | "asked" | "declined" | "undone" | "noticed";
+  actor: "pip" | "you";
+  job: string;
+  summary: string;
+  count: number;
+  bytes: number;
+  batch: number | null;
+  undoable: boolean;
+};
+
+const sampleActivity: Activity[] = [
+  { id: 3, at: Date.now() / 1000 - 60, kind: "did", actor: "pip", job: "file-by-rule", summary: "Filed invoice-0042.pdf into Documents/Invoices by your automatic rule", count: 1, bytes: 120000, batch: 9, undoable: true },
+  { id: 2, at: Date.now() / 1000 - 120, kind: "held", actor: "pip", job: "file-by-rule", summary: "Left a private document for you: Pip never moves private documents on its own", count: 0, bytes: 0, batch: null, undoable: false },
+  { id: 1, at: Date.now() / 1000 - 180, kind: "noticed", actor: "pip", job: "watch", summary: "Noticed 2 new downloads", count: 2, bytes: 0, batch: null, undoable: false },
+];
+
+export async function activityLog(): Promise<Activity[]> {
+  return inTauri ? invoke("activity_log") : sampleActivity;
+}
+
+/** Puts back everything Pip did on its own since local midnight. */
+export async function undoPipToday(): Promise<BatchUndone> {
+  return inTauri ? invoke("undo_pip_today", { utcOffsetMinutes: -new Date().getTimezoneOffset() }) : { undone: 1, failed: [] };
+}
+
 export async function history(): Promise<Entry[]> {
   return inTauri ? invoke("history") : sampleHistory;
 }

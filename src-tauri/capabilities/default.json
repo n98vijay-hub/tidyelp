@@ -32,6 +32,8 @@
     "allow-get-autostart",
     "allow-set-autostart",
     "allow-history",
+    "allow-activity-log",
+    "allow-undo-pip-today",
     "allow-undo-entry",
     "allow-undo-last",
     "allow-storage-report",

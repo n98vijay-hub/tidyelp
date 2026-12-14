@@ -14,6 +14,7 @@
 //!   one, is marked "autopilot" in history, and can be undone.
 
 use crate::actions::{self, Done, FilingRoots};
+use crate::activity::{self, Activity, Actor, Kind};
 use crate::db::Db;
 use crate::guardian::{self, Signal};
 use crate::organizer::{self, Suggestion};
@@ -127,9 +128,57 @@ pub struct Filed {
     pub done: Done,
 }
 
+/// The job's name in the activity log.
+pub const JOB: &str = "file-by-rule";
+
+impl Hold {
+    /// Why the file was left, in the user's words.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Hold::NotAutomatic => "its rule isn't set to automatic any more",
+            Hold::Private => "Pip never moves private documents on its own",
+            Hold::WarningSigns => "it has a warning sign (a program, script or disguised file)",
+            Hold::Paused => "Autopilot is paused",
+            Hold::DailyLimit => "Pip reached today's limit of automatic moves",
+            Hold::NotInDownloads => "it isn't in Downloads any more",
+            Hold::UndoneBefore => "you put it back before, so Pip leaves it where you want it",
+        }
+    }
+}
+
 /// Checks one file again and, if every limit allows it, files it. Returns
 /// `Ok(Err(hold))` with the reason when the file is left for the user.
+/// Both outcomes are written to the activity log.
 pub fn file_one(
+    db: &Db,
+    path: &Path,
+    downloads: &Path,
+    roots: &FilingRoots,
+    now: i64,
+) -> Result<Result<Filed, Hold>, String> {
+    let result = file_one_inner(db, path, downloads, roots, now);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match &result {
+        Ok(Ok(f)) => {
+            let a = Activity::new(Kind::Did, Actor::Pip, JOB, format!("Filed {} into {} by your automatic rule", f.file_name, f.destination))
+                .files(1, f.done.bytes)
+                .batch(Some(f.batch))
+                .at(now);
+            let _ = activity::record(db, a);
+        }
+        // Gone from Downloads: the user dealt with it, nothing to say.
+        Ok(Err(Hold::NotInDownloads)) => {}
+        Ok(Err(h)) => {
+            let shown = activity::shown_name(&name, *h == Hold::Private);
+            let a = Activity::new(Kind::Held, Actor::Pip, JOB, format!("Left {shown} for you: {}", h.reason())).at(now);
+            let _ = activity::record(db, a);
+        }
+        Err(_) => {}
+    }
+    result
+}
+
+fn file_one_inner(
     db: &Db,
     path: &Path,
     downloads: &Path,
@@ -255,10 +304,19 @@ mod tests {
         assert_eq!(filed.destination, "Documents/Music");
         let entry = db.entry(filed.done.entry_id).unwrap().unwrap();
         assert_eq!(entry.source.as_deref(), Some(SOURCE));
+        // The log says what happened, and offers the undo.
+        let log = activity::recent(&db, 10, 1_000).unwrap();
+        assert_eq!(log[0].entry.kind, Kind::Did);
+        assert_eq!(log[0].entry.batch, Some(filed.batch));
+        assert!(log[0].undoable);
+        assert_eq!(log[1].entry.kind, Kind::Held, "the first try was held: rule not automatic");
+        assert_eq!(activity::pip_batches_since(&db, 0).unwrap(), [filed.batch]);
 
         let undone = actions::undo_batch(&db, filed.batch, &[downloads.clone(), roots.documents.clone()]).unwrap();
         assert_eq!(undone.undone, 1, "{undone:?}");
         assert!(file.exists());
+        assert!(!activity::recent(&db, 10, 1_000).unwrap()[0].undoable, "already put back");
+        assert!(activity::pip_batches_since(&db, 0).unwrap().is_empty());
         // Put back by the user: Autopilot leaves it alone from now on.
         assert_eq!(file_one(&db, &file, &downloads, &roots, 1_000).unwrap().unwrap_err(), Hold::UndoneBefore);
         assert!(file.exists());

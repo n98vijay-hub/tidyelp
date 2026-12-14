@@ -109,7 +109,7 @@ const STATUS: Record<Entry["status"], string> = { done: "Done", failed: "Didn't 
 export function HistoryPanel(props: { entries: Entry[]; onUndo: (e: Entry) => void; busy: boolean }) {
   return (
     <div className="card">
-      <h2>What Pip did</h2>
+      <h2>Every file change</h2>
       {props.entries.length === 0 ? (
         <p className="hint">Nothing yet. Every file Pip moves or sends to the Trash shows up here, and stays here after you close the app.</p>
       ) : (

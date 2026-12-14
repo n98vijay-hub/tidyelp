@@ -25,6 +25,8 @@ const COMMANDS: &[&str] = &[
     "get_autostart",
     "set_autostart",
     "history",
+    "activity_log",
+    "undo_pip_today",
     "undo_entry",
     "undo_last",
     "storage_report",

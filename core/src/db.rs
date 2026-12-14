@@ -96,6 +96,20 @@ const MIGRATIONS: &[&str] = &[
     // user turns it on), and the journal says which moves Autopilot made.
     "ALTER TABLE rules ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE journal ADD COLUMN source TEXT;",
+    // 4: the activity log: every decision Pip made or was asked to make,
+    // including what it held back and why. Plain words only, never contents.
+    "CREATE TABLE activity (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        job TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        batch INTEGER
+    );
+    CREATE INDEX activity_at ON activity(at);",
 ];
 
 pub fn now() -> i64 {
@@ -131,6 +145,61 @@ impl Db {
             tx.commit()?;
         }
         Ok(Db { conn })
+    }
+
+    // ---- activity log ----
+
+    pub fn add_activity(&self, a: &crate::activity::Activity) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO activity (at, kind, actor, job, summary, count, bytes, batch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![a.at, a.kind.as_str(), a.actor.as_str(), a.job, a.summary, a.count, a.bytes, a.batch],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Newest first.
+    pub fn activities(&self, limit: u32) -> Result<Vec<crate::activity::Activity>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, at, kind, actor, job, summary, count, bytes, batch FROM activity ORDER BY at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit], |r| {
+            Ok(crate::activity::Activity {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                kind: crate::activity::Kind::parse(&r.get::<_, String>(2)?).unwrap_or(crate::activity::Kind::Noticed),
+                actor: crate::activity::Actor::parse(&r.get::<_, String>(3)?),
+                job: r.get(4)?,
+                summary: r.get(5)?,
+                count: r.get(6)?,
+                bytes: r.get(7)?,
+                batch: r.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Deletes log entries older than `before` (seconds). The journal is untouched.
+    pub fn prune_activity(&self, before: i64) -> Result<usize> {
+        self.conn.execute("DELETE FROM activity WHERE at < ?1", params![before])
+    }
+
+    /// Journal batches Pip made on its own (`actor` pip, kind did) since `since`.
+    pub fn pip_batches_since(&self, since: i64) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT batch FROM activity WHERE actor = 'pip' AND kind = 'did' AND batch IS NOT NULL AND at >= ?1 ORDER BY batch DESC",
+        )?;
+        let rows = st.query_map(params![since], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// True if the batch still has a move or trash that can be undone.
+    pub fn batch_undoable(&self, batch: i64) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM journal WHERE batch = ?1 AND status = 'done' AND (detail IS NULL OR detail != 'Put back (undo)')",
+            params![batch],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     // ---- scans ----

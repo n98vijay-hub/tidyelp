@@ -1,7 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   applyFix, fileItem, trashDownload, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
-  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, DigestSettings, getDigestSettings,
+  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
@@ -14,6 +14,7 @@ import { PlanAsk, PlanPanel } from "./planPanel";
 import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./brain";
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
+import { ActivityPanel } from "./activityPanel";
 import { AutopilotPanel, DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
@@ -52,6 +53,7 @@ export default function App() {
   const [space, setSpace] = useState<SpaceView | null>(null);
   const [choice, setChoice] = useState<Choice>({ keep: {}, trash: new Set() });
   const [entries, setEntries] = useState<Entry[]>([]);
+  const [diary, setDiary] = useState<Activity[]>([]);
   const [problems, setProblems] = useState<Problem[] | null>(null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [draft, setDraft] = useState("");
@@ -194,6 +196,34 @@ export default function App() {
 
   function refreshHistory() {
     history().then(setEntries).catch(() => {});
+    activityLog().then(setDiary).catch(() => {});
+  }
+
+  async function undoDiary(a: Activity) {
+    if (a.batch === null) return;
+    setBusy(true);
+    try {
+      const r = await undoPlan(a.batch);
+      say(r.failed.length ? `I couldn't put everything back: ${r.failed[0][1]}` : "Done, that's back where it was.");
+    } catch (e) {
+      say(`I couldn't undo that: ${String(e)}`);
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
+  }
+
+  async function undoToday() {
+    setBusy(true);
+    try {
+      const r = await undoPipToday();
+      say(r.failed.length ? `I put back ${r.undone}, but ${r.failed.length} couldn't move: ${r.failed[0][1]}` : `Done. I put back all ${r.undone} things I did on my own today.`);
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
   }
 
   async function changeMemory(change: Promise<Memory>) {
@@ -769,6 +799,8 @@ export default function App() {
           />
 
           <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} onAuto={changeRuleAuto} />
+
+          <ActivityPanel list={diary} onUndo={undoDiary} onUndoToday={undoToday} busy={busy} />
 
           <HistoryPanel entries={entries} onUndo={undoOne} busy={busy} />
 
