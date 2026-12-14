@@ -139,6 +139,15 @@ jobs:
           releaseDraft: true
           prerelease: true
           args: ${{ matrix.args }}
+      # An unsigned Apple-silicon app is reported as "damaged" with no way
+      # to open it. Every Mac build must carry at least an ad-hoc signature.
+      - name: Check the Mac app is signed
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app=$(ls -d src-tauri/target/*/release/bundle/macos/Tidyelp.app | head -1)
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -E "Signature|Identifier|Format"
       - name: Keep test installers (pull requests only)
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4

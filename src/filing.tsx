@@ -11,6 +11,7 @@ function splitDestination(d: string): [string, string] {
 function DownloadRow(props: {
   item: OrganizeItem;
   onApprove: (s: OrganizeItem, folder?: string) => void;
+  onTrash: (s: OrganizeItem) => void;
   onCheck: (s: OrganizeItem) => void;
   busy: boolean;
 }) {
@@ -34,18 +35,28 @@ function DownloadRow(props: {
         </span>
         {s.sensitive && <em>Looks private: check where it should go</em>}
         {s.syncs_to && <em className="sync">This folder syncs to {s.syncs_to}</em>}
-        {s.signals.map((g) => (
-          <em key={g.kind} className="warn">
-            Warning sign: {g.text}
-          </em>
-        ))}
-        {s.signals.length > 0 && (
-          <span className="note">Warning signs aren't a virus detection. Your antivirus can check the file.</span>
+        {s.signals.map((g) =>
+          // A program file is expected for an installer, so it's a note, not a red warning.
+          g.kind === "runs_code" ? (
+            <span key={g.kind} className="note">{g.text}.</span>
+          ) : (
+            <em key={g.kind} className="warn">
+              Warning sign: {g.text}
+            </em>
+          ),
+        )}
+        {s.signals.some((g) => g.kind !== "runs_code") && (
+          <span className="note">A warning sign, not a virus detection.</span>
         )}
         <div className="actions">
           <button type="button" className="link" onClick={() => setEditing(!editing)}>
             {editing ? "Keep Pip's folder" : "Change folder"}
           </button>
+          {s.category === "Installer" && (
+            <button type="button" className="link" disabled={props.busy} onClick={() => props.onTrash(s)}>
+              Already installed? Move to Trash
+            </button>
+          )}
           {s.signals.length > 0 && (
             <button type="button" className="link" disabled={props.busy} onClick={() => props.onCheck(s)}>
               Check with antivirus
@@ -72,6 +83,7 @@ function DownloadRow(props: {
 export function DownloadsPanel(props: {
   items: OrganizeItem[];
   onApprove: (s: OrganizeItem, folder?: string) => void;
+  onTrash: (s: OrganizeItem) => void;
   onCheck: (s: OrganizeItem) => void;
   onUndo: () => void;
   proposal: Proposal | null;
@@ -98,7 +110,7 @@ export function DownloadsPanel(props: {
       )}
       <ul className="list">
         {props.items.map((s) => (
-          <DownloadRow key={s.id} item={s} onApprove={props.onApprove} onCheck={props.onCheck} busy={props.busy} />
+          <DownloadRow key={s.id} item={s} onApprove={props.onApprove} onTrash={props.onTrash} onCheck={props.onCheck} busy={props.busy} />
         ))}
       </ul>
       <button type="button" className="link" onClick={props.onUndo}>

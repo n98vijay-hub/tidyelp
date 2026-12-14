@@ -42,11 +42,52 @@ pub struct Report {
 const INSTALLER_EXT: &[&str] = &["exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage"];
 const MAX_FILES: usize = 50_000;
 
-/// Walks `dir` (not following links), skipping hidden folders and cloud files
-/// that aren't on this computer. Stops at MAX_FILES. Returns how many
-/// online-only files were skipped.
+/// Folders that hold app or developer internals, never the user's own
+/// documents. Removing a "duplicate" from one of these can break a program or
+/// a code project, so Tidyelp doesn't look inside them at all.
+const INTERNAL_DIRS: &[&str] = &[
+    "node_modules", "bower_components", "vendor", "venv", "env", "__pycache__", "site-packages",
+    "target", "build", "dist", "out", "Pods", "DerivedData", "Library", "AppData",
+    "Program Files", "Program Files (x86)", "Applications",
+];
+
+/// Folder types that are really one item on a Mac (apps, libraries, projects).
+const PACKAGE_SUFFIXES: &[&str] = &[
+    ".app", ".bundle", ".framework", ".plugin", ".kext", ".photoslibrary", ".musiclibrary",
+    ".tvlibrary", ".imovielibrary", ".fcpbundle", ".lrlibrary", ".xcodeproj", ".xcworkspace",
+    ".pkg", ".mpkg", ".logicx", ".band", ".sparsebundle",
+];
+
+/// Files that mark the top of a code project. A project's files depend on each
+/// other (even when two copies look identical), so the whole folder is skipped.
+const PROJECT_MARKERS: &[&str] = &[
+    ".git", "package.json", "Cargo.toml", "go.mod", "pyproject.toml", "setup.py", "requirements.txt",
+    "pom.xml", "build.gradle", "build.gradle.kts", "composer.json", "Gemfile", "Package.swift",
+    "CMakeLists.txt", "Makefile", "supabase", ".hg", ".svn",
+];
+
+/// True for folders Tidyelp must not search for things to clean up.
+pub fn is_internal_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return true };
+    if INTERNAL_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return true;
+    }
+    PROJECT_MARKERS.iter().any(|m| fs::symlink_metadata(path.join(m)).is_ok())
+}
+
+/// Walks `dir` (not following links), skipping hidden folders, app and
+/// developer internals (see `is_internal_dir`), and cloud files that aren't
+/// on this computer. Stops at MAX_FILES. Returns how many online-only files
+/// were skipped.
 pub(crate) fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> usize {
     let mut skipped = 0;
+    if PROJECT_MARKERS.iter().any(|m| fs::symlink_metadata(dir.join(m)).is_ok()) {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return 0 };
     for e in entries.flatten() {
         if out.len() >= MAX_FILES {
@@ -59,7 +100,9 @@ pub(crate) fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> usize 
             continue;
         }
         if meta.is_dir() {
-            skipped += walk(&path, out);
+            if !is_internal_dir(&path) {
+                skipped += walk(&path, out);
+            }
         } else if meta.is_file() {
             if cloud::online_only(&meta) {
                 skipped += 1;
@@ -135,6 +178,49 @@ mod tests {
         }
         fs::write(&p, body).unwrap();
         p
+    }
+
+    #[test]
+    fn code_projects_and_app_internals_are_never_offered() {
+        let d = tempfile::tempdir().unwrap();
+        let same = b"identical bytes in many places";
+        // User documents: these two are real duplicates.
+        write(d.path(), "Photos/beach.jpg", same);
+        write(d.path(), "Backup/beach.jpg", same);
+        // Developer and app internals with the same bytes.
+        write(d.path(), "site/node_modules/esbuild/bin/esbuild", same);
+        write(d.path(), "other/node_modules/esbuild/bin/esbuild", same);
+        write(d.path(), "repo-a/package.json", b"{}");
+        write(d.path(), "repo-a/supabase/migrations/001.sql", same);
+        write(d.path(), "repo-b/.git/HEAD", b"ref");
+        write(d.path(), "repo-b/supabase/migrations/001.sql", same);
+        write(d.path(), "rust/Cargo.toml", b"[package]");
+        write(d.path(), "rust/src/data.bin", same);
+        write(d.path(), "py/venv/lib/x.py", same);
+        write(d.path(), "web/dist/app.js", same);
+        write(d.path(), "Tool.app/Contents/Resources/x", same);
+        write(d.path(), "Library/Caches/x", same);
+        let r = analyze(&[d.path().to_path_buf()], None, Duration::from_secs(1), 1);
+        assert_eq!(r.duplicates.len(), 1);
+        let mut found: Vec<String> = r.duplicates[0]
+            .copies
+            .iter()
+            .map(|c| c.path.strip_prefix(d.path()).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["Backup/beach.jpg".to_string(), "Photos/beach.jpg".to_string()]);
+        // Large files inside projects aren't offered either.
+        assert!(r.large_files.iter().all(|f| f.path.starts_with(d.path().join("Photos")) || f.path.starts_with(d.path().join("Backup"))));
+    }
+
+    #[test]
+    fn a_folder_that_is_itself_a_project_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), ".git/HEAD", b"ref");
+        write(d.path(), "a.txt", b"same");
+        write(d.path(), "b.txt", b"same");
+        let r = analyze(&[d.path().to_path_buf()], None, Duration::from_secs(1), 1);
+        assert!(r.duplicates.is_empty() && r.large_files.is_empty());
     }
 
     #[test]

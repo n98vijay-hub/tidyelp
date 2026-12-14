@@ -12,7 +12,7 @@
 
 ## Signing
 
-Without signing, the installers work but Mac and Windows show a security warning.
+Without signing, the installers work but Mac and Windows show a security warning. Mac builds are always ad-hoc signed (`signingIdentity: "-"`), because a completely unsigned Apple-silicon app is reported as "damaged" with no way to open it; the workflow checks this with `codesign --verify`.
 
 **Mac** (Apple Developer Program, $99 a year). Add these repository secrets under Settings, Secrets and variables, Actions:
 

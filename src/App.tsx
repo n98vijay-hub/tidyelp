@@ -1,6 +1,6 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
-  applyFix, fileItem, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
+  applyFix, fileItem, trashDownload, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
   storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
@@ -17,6 +17,7 @@ import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { AutopilotPanel, DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
+import { friendlyAppName } from "./appName";
 import { Mood, PipStage } from "./pip/Pip";
 import { Graphics, useSavingPower } from "./pip/power";
 import { calmer, direct, initialDirector, loadPipSettings, PipSettings, savePipSettings, tick } from "./pip/director";
@@ -239,7 +240,7 @@ export default function App() {
           `Health score ${s.health_score}. ` +
             (disk ? `${disk.free_gb} GB free on ${disk.name || "your main disk"}. ` : "") +
             `Memory is ${Math.round(s.memory_used_pct)}% used` +
-            (s.top_apps[0] ? `, mostly by ${s.top_apps[0].name}.` : "."),
+            (s.top_apps[0] ? `, mostly by ${friendlyAppName(s.top_apps[0].name)}.` : "."),
         );
       } else if (job === "storage") {
         setSpeech("Let me see what's taking up your space…");
@@ -279,6 +280,19 @@ export default function App() {
       setSuggestions((list) => list.filter((x) => x.id !== s.id));
       setProposal(done.proposal);
       say(`Filed ${s.file_name}${folder ? ` in ${folder}` : ` in ${s.destination}`}.`);
+    } catch (e) {
+      say(`I couldn't move that one: ${String(e)}`);
+    } finally {
+      refreshHistory();
+    }
+  }
+
+  async function trashInstaller(s: OrganizeItem) {
+    setMood("work");
+    try {
+      await trashDownload(s.id);
+      setSuggestions((list) => list.filter((x) => x.id !== s.id));
+      say(`Moved ${s.file_name} to the Trash. It stays there if you need it back.`);
     } catch (e) {
       say(`I couldn't move that one: ${String(e)}`);
     } finally {
@@ -644,6 +658,7 @@ export default function App() {
           <DownloadsPanel
             items={suggestions}
             onApprove={approve}
+            onTrash={trashInstaller}
             onCheck={checkDownload}
             onUndo={undo}
             proposal={proposal}
