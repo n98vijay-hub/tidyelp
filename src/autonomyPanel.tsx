@@ -1,4 +1,4 @@
-import type { Autonomy, Level } from "./api";
+import type { Autonomy, Level, Offer } from "./api";
 import { minutesUntilTomorrow, TIER_WORDS } from "./activity";
 
 const LEVELS: { id: Level; name: string; words: string }[] = [
@@ -10,6 +10,8 @@ const LEVELS: { id: Level; name: string; words: string }[] = [
 /** How much Pip does on its own, and the pause button. */
 export function AutonomyPanel(props: {
   autonomy: Autonomy;
+  offers: Offer[];
+  onAnswer: (o: Offer, yes: boolean) => void;
   onLevel: (l: Level) => void;
   onPause: (minutes: number, resume?: boolean) => void;
   busy: boolean;
@@ -19,6 +21,25 @@ export function AutonomyPanel(props: {
   return (
     <div className="card">
       <h2>How much Pip does on its own</h2>
+      {props.offers.length > 0 && (
+        <ul className="list" aria-label="Pip asks">
+          {props.offers.map((o) => (
+            <li key={`${o.rule_id}-${o.kind}`} className="offer">
+              <div>
+                <strong>{o.words}</strong>
+              </div>
+              <div className="actions">
+                <button type="button" disabled={props.busy} onClick={() => props.onAnswer(o, true)}>
+                  {o.kind === "try_out" ? "Try for a week" : "Yes, do it on your own"}
+                </button>
+                <button type="button" className="link" disabled={props.busy} onClick={() => props.onAnswer(o, false)}>
+                  Not now
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
       <div role="radiogroup" aria-label="Autonomy level">
         {LEVELS.map((l) => (
           <label key={l.id} className="row level">

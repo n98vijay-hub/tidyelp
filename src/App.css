@@ -128,3 +128,5 @@ button, input, select { font: inherit; }
 .row.filters button[aria-pressed="true"]:not(.link):not(.primary) { background: var(--teal); color: #fff; border-color: var(--teal); }
 .row.level { flex-wrap: nowrap; align-items: flex-start; margin-bottom: 6px; }
 .row.level input { margin-top: 4px; }
+.list li.offer { flex-direction: column; align-items: stretch; }
+.list li.offer .actions { display: flex; gap: 14px; align-items: center; margin-top: 8px; }

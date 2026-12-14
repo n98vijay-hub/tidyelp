@@ -30,6 +30,8 @@ const COMMANDS: &[&str] = &[
     "get_autonomy",
     "set_autonomy_level",
     "pause_pip",
+    "autonomy_offers",
+    "answer_offer",
     "undo_entry",
     "undo_last",
     "storage_report",

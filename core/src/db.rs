@@ -110,6 +110,15 @@ const MIGRATIONS: &[&str] = &[
         batch INTEGER
     );
     CREATE INDEX activity_at ON activity(at);",
+    // 5: how much the user trusts each rule: approvals in a row, the 7-day
+    // try-out, and when Pip may next offer to make it automatic.
+    "CREATE TABLE rule_trust (
+        rule_id INTEGER PRIMARY KEY REFERENCES rules(id) ON DELETE CASCADE,
+        streak INTEGER NOT NULL DEFAULT 0,
+        tryout_until INTEGER,
+        tryout_seen INTEGER NOT NULL DEFAULT 0,
+        offer_after INTEGER NOT NULL DEFAULT 0
+    );",
 ];
 
 pub fn now() -> i64 {
@@ -200,6 +209,36 @@ impl Db {
             |r| r.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    // ---- rule trust ----
+
+    pub fn trust(&self, rule_id: i64) -> Result<crate::trust::Trust> {
+        let t = self
+            .conn
+            .query_row(
+                "SELECT streak, tryout_until, tryout_seen, offer_after FROM rule_trust WHERE rule_id = ?1",
+                params![rule_id],
+                |r| {
+                    Ok(crate::trust::Trust {
+                        streak: r.get::<_, i64>(0)? as u32,
+                        tryout_until: r.get(1)?,
+                        tryout_seen: r.get::<_, i64>(2)? as u32,
+                        offer_after: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(t.unwrap_or_default())
+    }
+
+    pub fn set_trust(&self, rule_id: i64, t: &crate::trust::Trust) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rule_trust (rule_id, streak, tryout_until, tryout_seen, offer_after) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(rule_id) DO UPDATE SET streak = ?2, tryout_until = ?3, tryout_seen = ?4, offer_after = ?5",
+            params![rule_id, t.streak as i64, t.tryout_until, t.tryout_seen as i64, t.offer_after],
+        )?;
+        Ok(())
     }
 
     // ---- scans ----

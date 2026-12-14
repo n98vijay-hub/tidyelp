@@ -15,7 +15,7 @@ use tidyelp_core::planner::{self, Plan, PlanInput};
 use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
 use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, TaskHub, TaskId, TaskKind, TaskMessage};
 use tidyelp_core::activity::{self, Activity, Actor, Kind as ActKind};
-use tidyelp_core::{jobs, policy};
+use tidyelp_core::{jobs, policy, trust};
 use tidyelp_core::{antivirus, autopilot, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 mod pipwin;
@@ -73,6 +73,21 @@ fn filed_words(done: &actions::Done, name: &str) -> String {
         "Filed a private document into your private folder".into()
     } else {
         format!("Filed {name} into {folder}")
+    }
+}
+
+/// The folder a filed file landed in, relative to Documents ("Finance/Taxes").
+fn documents_folder(done: &actions::Done) -> Option<String> {
+    let docs = filing_roots().ok()?.documents;
+    let rel = done.to.as_ref()?.parent()?.strip_prefix(&docs).ok()?;
+    Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+}
+
+/// After the user undid moves: any made by Autopilot send their rule back to asking.
+fn demote_undone(store: &tidyelp_core::db::Db, entries: &[Entry]) {
+    let now = tidyelp_core::db::now();
+    for e in entries.iter().filter(|e| e.source.as_deref() == Some(autopilot::SOURCE)) {
+        let _ = trust::demote(store, &file_name_of(&e.src), now);
     }
 }
 
@@ -177,6 +192,9 @@ fn file_item(
     let result = actions::file_item(&store, id, folder.as_deref(), &downloads_dir()?, &filing_roots()?);
     if let Ok(done) = &result {
         log(&store, Activity::new(ActKind::Did, Actor::You, "file", filed_words(done, &name)).files(1, done.bytes).batch(batch_of(&store, done.entry_id)));
+        if let Some(folder) = documents_folder(done) {
+            let _ = trust::note_manual_filing(&store, &name, &folder);
+        }
     }
     if let Some(task) = task {
         let outcome = match &result {
@@ -339,6 +357,9 @@ fn run_plan(
         let outcome = match actions::file_item_in(&store, step.item_id, Some(&step.folder), Some(batch), false, &downloads, &roots) {
             Ok(done) => {
                 out.filed += 1;
+                if let Some(folder) = documents_folder(&done) {
+                    let _ = trust::note_manual_filing(&store, &step.file_name, &folder);
+                }
                 StepOutcome::Moved {
                     item: step.item_id,
                     journal_entry: done.entry_id,
@@ -385,7 +406,11 @@ fn undo_plan(batch: i64, state: tauri::State<Store>, task_state: tauri::State<Ta
     let store = db(&state)?;
     let mut t = tasks(&task_state)?;
     let task = t.by_batch.remove(&batch).filter(|task| t.hub.undo_started(*task, batch).is_ok());
+    let entries = store.batch_entries(batch).unwrap_or_default();
     let result = actions::undo_batch(&store, batch, &undo_roots());
+    if result.is_ok() {
+        demote_undone(&store, &entries);
+    }
     if let Ok(r) = &result {
         log(&store, Activity::new(ActKind::Undone, Actor::You, "undo", format!("You put back {} file{}", r.undone, if r.undone == 1 { "" } else { "s" })).files(r.undone, 0));
     }
@@ -626,6 +651,22 @@ fn pause_pip(minutes: i64, resume: bool, state: tauri::State<Store>, ap: tauri::
     Ok(p)
 }
 
+/// Offers to let a rule try out, or run on its own, earned by the user's own choices.
+#[tauri::command(async)]
+fn autonomy_offers(state: tauri::State<Store>) -> Result<Vec<trust::Offer>, String> {
+    let store = db(&state)?;
+    trust::offers(&store, policy::level(&store), tidyelp_core::db::now())
+}
+
+/// The user's answer to an offer. Only the user's click in the main window calls this.
+#[tauri::command(async)]
+fn answer_offer(rule_id: i64, kind: trust::OfferKind, yes: bool, state: tauri::State<Store>) -> Result<Vec<trust::Offer>, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    trust::answer(&store, rule_id, kind, yes, now)?;
+    trust::offers(&store, policy::level(&store), now)
+}
+
 /// The activity log, newest first.
 #[tauri::command(async)]
 fn activity_log(state: tauri::State<Store>) -> Result<Vec<activity::Shown>, String> {
@@ -640,7 +681,9 @@ fn undo_pip_today(utc_offset_minutes: i64, state: tauri::State<Store>) -> Result
     let since = activity::day_start(tidyelp_core::db::now(), utc_offset_minutes.clamp(-14 * 60, 14 * 60) * 60);
     let mut total = actions::BatchUndone { undone: 0, failed: Vec::new() };
     for batch in activity::pip_batches_since(&store, since)? {
+        let entries = store.batch_entries(batch).unwrap_or_default();
         let r = actions::undo_batch(&store, batch, &undo_roots())?;
+        demote_undone(&store, &entries);
         total.undone += r.undone;
         total.failed.extend(r.failed);
     }
@@ -665,7 +708,11 @@ fn undo_entry(id: i64, state: tauri::State<Store>) -> Result<actions::Undone, St
 }
 
 fn log_undo(store: &tidyelp_core::db::Db, entry_id: i64) {
-    let name = store.entry(entry_id).ok().flatten().map(|e| file_name_of(&e.src)).unwrap_or_default();
+    let entry = store.entry(entry_id).ok().flatten();
+    if let Some(e) = &entry {
+        demote_undone(store, std::slice::from_ref(e));
+    }
+    let name = entry.map(|e| file_name_of(&e.src)).unwrap_or_default();
     log(store, Activity::new(ActKind::Undone, Actor::You, "undo", format!("You put {name} back")).files(1, 0));
 }
 
@@ -1101,6 +1148,9 @@ fn autopilot_split(app: &tauri::AppHandle, ready: &[PathBuf]) -> (Vec<(PathBuf, 
         if ok {
             auto.push((p.clone(), s.destination));
         } else {
+            if let Ok(d) = app.state::<Store>().0.lock() {
+                let _ = trust::observe_tryout(&d, &s, &rules, &tidyelp_core::guardian::signals(p), now);
+            }
             manual.push(p.clone());
         }
     }
@@ -1447,6 +1497,8 @@ pub fn run() {
             get_autonomy,
             set_autonomy_level,
             pause_pip,
+            autonomy_offers,
+            answer_offer,
             autopilot_status,
             set_autopilot_paused,
             decline_rule,

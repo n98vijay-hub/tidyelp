@@ -1,7 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   applyFix, fileItem, trashDownload, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
-  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, Autonomy, getAutonomy, setAutonomyLevel, pausePip, Level, DigestSettings, getDigestSettings,
+  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, Autonomy, getAutonomy, Offer, autonomyOffers, answerOffer, setAutonomyLevel, pausePip, Level, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
@@ -56,6 +56,7 @@ export default function App() {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [diary, setDiary] = useState<Activity[]>([]);
   const [autonomy, setAutonomy] = useState<Autonomy | null>(null);
+  const [offers, setOffers] = useState<Offer[]>([]);
   const [problems, setProblems] = useState<Problem[] | null>(null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [draft, setDraft] = useState("");
@@ -200,6 +201,23 @@ export default function App() {
     history().then(setEntries).catch(() => {});
     activityLog().then(setDiary).catch(() => {});
     getAutonomy().then(setAutonomy).catch(() => {});
+    autonomyOffers().then(setOffers).catch(() => {});
+  }
+
+  async function answer(o: Offer, yes: boolean) {
+    setBusy(true);
+    try {
+      setOffers(await answerOffer(o, yes));
+      if (!yes) say("Okay, I'll keep asking you.");
+      else if (o.kind === "try_out") say("Great. For a week I'll only write down what I would have done, then show you.");
+      else say("Thanks. I'll file those on my own now, and you can undo any of it.");
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
+      refreshHistory();
+      listRules().then(setRules).catch(() => {});
+    }
   }
 
   async function changeLevel(l: Level) {
@@ -828,7 +846,7 @@ export default function App() {
 
           <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} onAuto={changeRuleAuto} />
 
-          {autonomy && <AutonomyPanel autonomy={autonomy} onLevel={changeLevel} onPause={pauseOrResume} busy={busy} />}
+          {autonomy && <AutonomyPanel autonomy={autonomy} offers={offers} onAnswer={answer} onLevel={changeLevel} onPause={pauseOrResume} busy={busy} />}
 
           <ActivityPanel list={diary} onUndo={undoDiary} onUndoToday={undoToday} busy={busy} />
 

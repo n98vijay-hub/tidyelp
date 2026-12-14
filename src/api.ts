@@ -270,6 +270,23 @@ export async function pausePip(minutes: number, resume = false): Promise<PauseSt
   return pause;
 }
 
+export type OfferKind = "try_out" | "turn_on";
+export type Offer = { rule_id: number; kind: OfferKind; words: string };
+
+let sampleOffers: Offer[] = [
+  { rule_id: 1, kind: "try_out", words: "You filed .pdf files into Documents/Invoices 3 times in a row. Want Pip to try doing it for a week? It will only show you what it would have done." },
+];
+
+export async function autonomyOffers(): Promise<Offer[]> {
+  return inTauri ? invoke("autonomy_offers") : sampleOffers;
+}
+
+export async function answerOffer(o: Offer, yes: boolean): Promise<Offer[]> {
+  if (inTauri) return invoke("answer_offer", { ruleId: o.rule_id, kind: o.kind, yes });
+  sampleOffers = sampleOffers.filter((x) => x !== o);
+  return sampleOffers;
+}
+
 export async function history(): Promise<Entry[]> {
   return inTauri ? invoke("history") : sampleHistory;
 }

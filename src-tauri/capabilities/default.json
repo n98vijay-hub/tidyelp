@@ -37,6 +37,8 @@
     "allow-get-autonomy",
     "allow-set-autonomy-level",
     "allow-pause-pip",
+    "allow-autonomy-offers",
+    "allow-answer-offer",
     "allow-undo-entry",
     "allow-undo-last",
     "allow-storage-report",
