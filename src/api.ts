@@ -230,6 +230,46 @@ export async function undoPipToday(): Promise<BatchUndone> {
   return inTauri ? invoke("undo_pip_today", { utcOffsetMinutes: -new Date().getTimezoneOffset() }) : { undone: 1, failed: [] };
 }
 
+export type Level = "hands_on" | "helper" | "autopilot";
+export type PauseState = { state: "running" } | { state: "until"; at: number } | { state: "until_resumed" };
+export type Tier = "watch" | "do_and_tell" | "prepare_and_ask" | "never_alone";
+export type Autonomy = {
+  level: Level;
+  pause: PauseState;
+  left_today: number;
+  daily_limit: number;
+  jobs: { job: string; describe: string; ceiling: Tier }[];
+};
+
+let sampleAutonomy: Autonomy = {
+  level: "helper",
+  pause: { state: "running" },
+  left_today: 48,
+  daily_limit: 50,
+  jobs: [
+    { job: "file-by-rule", describe: "File new downloads into Documents by your rules", ceiling: "do_and_tell" },
+    { job: "trash-duplicates", describe: "Move extra copies of the same file to the Trash", ceiling: "prepare_and_ask" },
+    { job: "empty-trash", describe: "Empty the Trash", ceiling: "never_alone" },
+  ],
+};
+
+export async function getAutonomy(): Promise<Autonomy> {
+  return inTauri ? invoke("get_autonomy") : sampleAutonomy;
+}
+
+export async function setAutonomyLevel(level: Level): Promise<void> {
+  if (inTauri) return invoke("set_autonomy_level", { level });
+  sampleAutonomy = { ...sampleAutonomy, level };
+}
+
+/** minutes 0 = until turned back on. */
+export async function pausePip(minutes: number, resume = false): Promise<PauseState> {
+  if (inTauri) return invoke("pause_pip", { minutes, resume });
+  const pause: PauseState = resume ? { state: "running" } : minutes > 0 ? { state: "until", at: Date.now() / 1000 + minutes * 60 } : { state: "until_resumed" };
+  sampleAutonomy = { ...sampleAutonomy, pause };
+  return pause;
+}
+
 export async function history(): Promise<Entry[]> {
   return inTauri ? invoke("history") : sampleHistory;
 }

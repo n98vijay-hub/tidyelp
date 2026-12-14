@@ -1,7 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   applyFix, fileItem, trashDownload, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
-  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, DigestSettings, getDigestSettings,
+  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, Autonomy, getAutonomy, setAutonomyLevel, pausePip, Level, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
@@ -15,6 +15,7 @@ import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./bra
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { ActivityPanel } from "./activityPanel";
+import { AutonomyPanel } from "./autonomyPanel";
 import { AutopilotPanel, DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
@@ -54,6 +55,7 @@ export default function App() {
   const [choice, setChoice] = useState<Choice>({ keep: {}, trash: new Set() });
   const [entries, setEntries] = useState<Entry[]>([]);
   const [diary, setDiary] = useState<Activity[]>([]);
+  const [autonomy, setAutonomy] = useState<Autonomy | null>(null);
   const [problems, setProblems] = useState<Problem[] | null>(null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [draft, setDraft] = useState("");
@@ -197,6 +199,31 @@ export default function App() {
   function refreshHistory() {
     history().then(setEntries).catch(() => {});
     activityLog().then(setDiary).catch(() => {});
+    getAutonomy().then(setAutonomy).catch(() => {});
+  }
+
+  async function changeLevel(l: Level) {
+    try {
+      await setAutonomyLevel(l);
+      say(l === "hands_on" ? "Okay, I'll ask before doing anything." : l === "helper" ? "Okay, I'll only do the jobs you switched on." : "Okay. I'll do the jobs you switched on, and offer to help with more sooner.");
+    } catch (e) {
+      say(String(e));
+    } finally {
+      refreshHistory();
+      autopilotStatus().then(setAutopilot).catch(() => {});
+    }
+  }
+
+  async function pauseOrResume(minutes: number, resume = false) {
+    try {
+      await pausePip(minutes, resume);
+      say(resume ? "Back to work." : "Paused. I won't change anything on my own until then.");
+    } catch (e) {
+      say(String(e));
+    } finally {
+      refreshHistory();
+      autopilotStatus().then(setAutopilot).catch(() => {});
+    }
   }
 
   async function undoDiary(a: Activity) {
@@ -452,6 +479,7 @@ export default function App() {
     try {
       await setAutopilotPaused(paused);
       setAutopilot(await autopilotStatus());
+      refreshHistory();
     } catch (e) {
       say(String(e));
     }
@@ -799,6 +827,8 @@ export default function App() {
           />
 
           <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} onAuto={changeRuleAuto} />
+
+          {autonomy && <AutonomyPanel autonomy={autonomy} onLevel={changeLevel} onPause={pauseOrResume} busy={busy} />}
 
           <ActivityPanel list={diary} onUndo={undoDiary} onUndoToday={undoToday} busy={busy} />
 

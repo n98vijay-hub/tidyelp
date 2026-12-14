@@ -15,6 +15,8 @@
 
 use crate::actions::{self, Done, FilingRoots};
 use crate::activity::{self, Activity, Actor, Kind};
+use crate::jobs::Job;
+use crate::policy::{self, Decision, Facts, Level, Reason};
 use crate::db::Db;
 use crate::guardian::{self, Signal};
 use crate::organizer::{self, Suggestion};
@@ -26,11 +28,11 @@ use std::path::{Path, PathBuf};
 /// Seconds Pip waits after a download is ready before filing it.
 pub const WAIT_SECS: i64 = 60;
 /// Most moves Autopilot makes in any 24 hours.
-pub const DAILY_LIMIT: usize = 50;
+pub const DAILY_LIMIT: usize = policy::DAILY_LIMIT;
 /// The journal's name for moves Autopilot made.
 pub const SOURCE: &str = "autopilot";
 /// The pref that pauses Autopilot ("1" = paused).
-pub const PAUSED_PREF: &str = "autopilot.paused";
+pub const PAUSED_PREF: &str = policy::PAUSE_PREF;
 
 /// Why Autopilot left a file for the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -50,22 +52,58 @@ pub enum Hold {
     NotInDownloads,
     /// The user undid Autopilot's move of this file, so it stays where they put it.
     UndoneBefore,
+    /// The user chose the Hands-on level: Pip asks first.
+    HandsOn,
+}
+
+/// The user's settings that apply to every file: level, pause, today's room.
+#[derive(Debug, Clone, Copy)]
+pub struct Gate {
+    pub level: Level,
+    pub paused: bool,
+    pub left_today: usize,
+}
+
+impl Gate {
+    pub fn read(db: &Db, now: i64) -> Gate {
+        Gate { level: policy::level(db), paused: paused(db, now), left_today: left_today(db, now) }
+    }
+}
+
+fn hold_for(r: Reason) -> Hold {
+    match r {
+        Reason::Private => Hold::Private,
+        Reason::WarningSigns => Hold::WarningSigns,
+        Reason::AlwaysAsks | Reason::NoStandingYes => Hold::NotAutomatic,
+        Reason::HandsOn => Hold::HandsOn,
+        Reason::Paused => Hold::Paused,
+        Reason::DailyLimit => Hold::DailyLimit,
+    }
+}
+
+/// The rule that may file this file on its own: set to automatic, and the
+/// one that decided its destination inside Documents.
+fn automatic_rule<'a>(s: &Suggestion, rules: &'a [Rule]) -> Option<&'a Rule> {
+    let rule = rules::matching(rules, &s.file_name).filter(|r| r.auto)?;
+    (rules::clean_folder(&rule.folder).as_deref() == Some(s.destination.as_str())).then_some(rule)
 }
 
 /// Decides whether one file may be filed automatically, and by which rule.
-/// Pure: the caller supplies what it found out about the file.
-pub fn decide<'a>(s: &Suggestion, rules: &'a [Rule], signals: &[Signal]) -> Result<&'a Rule, Hold> {
-    if s.sensitive {
-        return Err(Hold::Private);
-    }
-    if !signals.is_empty() {
-        return Err(Hold::WarningSigns);
-    }
-    let rule = rules::matching(rules, &s.file_name).filter(|r| r.auto).ok_or(Hold::NotAutomatic)?;
-    // The rule must be what decided the destination, and point inside Documents.
-    match rules::clean_folder(&rule.folder) {
-        Some(f) if f == s.destination => Ok(rule),
-        _ => Err(Hold::NotAutomatic),
+/// Pure: the caller supplies what it found out about the file and the gate.
+/// The answer comes from `policy::decide`, the one place that rules on autonomy.
+pub fn decide<'a>(s: &Suggestion, rules: &'a [Rule], signals: &[Signal], gate: Gate) -> Result<&'a Rule, Hold> {
+    let rule = automatic_rule(s, rules);
+    let facts = Facts {
+        level: gate.level,
+        paused: gate.paused,
+        standing_yes: rule.is_some(),
+        left_today: gate.left_today,
+        private: s.sensitive,
+        flagged: !signals.is_empty(),
+    };
+    match policy::decide(Job::FileByRule, facts) {
+        Decision::Do => rule.ok_or(Hold::NotAutomatic),
+        Decision::Ask(r) | Decision::Hold(r) => Err(hold_for(r)),
     }
 }
 
@@ -106,8 +144,8 @@ pub fn was_undone(db: &Db, path: &Path) -> bool {
     db.undone_by_user(SOURCE, path).unwrap_or(true)
 }
 
-pub fn paused(db: &Db) -> bool {
-    db.pref(PAUSED_PREF).ok().flatten().as_deref() == Some("1")
+pub fn paused(db: &Db, now: i64) -> bool {
+    policy::pause(db, now) != policy::Pause::Running
 }
 
 /// Moves Autopilot may still make in the 24 hours up to `now`.
@@ -138,7 +176,8 @@ impl Hold {
             Hold::NotAutomatic => "its rule isn't set to automatic any more",
             Hold::Private => "Pip never moves private documents on its own",
             Hold::WarningSigns => "it has a warning sign (a program, script or disguised file)",
-            Hold::Paused => "Autopilot is paused",
+            Hold::Paused => "Pip is paused",
+            Hold::HandsOn => "you chose Hands-on, so Pip asks first",
             Hold::DailyLimit => "Pip reached today's limit of automatic moves",
             Hold::NotInDownloads => "it isn't in Downloads any more",
             Hold::UndoneBefore => "you put it back before, so Pip leaves it where you want it",
@@ -185,12 +224,6 @@ fn file_one_inner(
     roots: &FilingRoots,
     now: i64,
 ) -> Result<Result<Filed, Hold>, String> {
-    if paused(db) {
-        return Ok(Err(Hold::Paused));
-    }
-    if left_today(db, now) == 0 {
-        return Ok(Err(Hold::DailyLimit));
-    }
     if path.parent() != Some(downloads) || crate::safefs::regular_file(path).is_err() {
         return Ok(Err(Hold::NotInDownloads));
     }
@@ -200,7 +233,7 @@ fn file_one_inner(
     let rules = db.rules().map_err(|e| e.to_string())?;
     let s = organizer::classify(path, &rules);
     let signals = guardian::signals(path);
-    let rule = match decide(&s, &rules, &signals) {
+    let rule = match decide(&s, &rules, &signals, Gate::read(db, now)) {
         Ok(r) => r.clone(),
         Err(h) => return Ok(Err(h)),
     };
@@ -226,6 +259,8 @@ mod tests {
     use crate::rules::Match;
     use std::fs;
 
+    const OPEN: Gate = Gate { level: Level::Helper, paused: false, left_today: 10 };
+
     fn rule(value: &str, folder: &str, auto: bool) -> Rule {
         Rule { id: 7, kind: Match::Extension, value: value.into(), folder: folder.into(), created_at: 0, auto }
     }
@@ -244,25 +279,29 @@ mod tests {
     #[test]
     fn only_rules_set_to_automatic_file_on_their_own() {
         let off = [rule("mp3", "Music", false)];
-        assert_eq!(decide(&sug("a.mp3", "Music", false), &off, &[]).unwrap_err(), Hold::NotAutomatic);
+        assert_eq!(decide(&sug("a.mp3", "Music", false), &off, &[], OPEN).unwrap_err(), Hold::NotAutomatic);
         let on = [rule("mp3", "Music", true)];
-        assert_eq!(decide(&sug("a.mp3", "Music", false), &on, &[]).unwrap().id, 7);
-        assert_eq!(decide(&sug("a.wav", "Music", false), &on, &[]).unwrap_err(), Hold::NotAutomatic);
+        assert_eq!(decide(&sug("a.mp3", "Music", false), &on, &[], OPEN).unwrap().id, 7);
+        let hands_on = Gate { level: Level::HandsOn, ..OPEN };
+        assert_eq!(decide(&sug("a.mp3", "Music", false), &on, &[], hands_on).unwrap_err(), Hold::HandsOn);
+        let paused = Gate { paused: true, ..OPEN };
+        assert_eq!(decide(&sug("a.mp3", "Music", false), &on, &[], paused).unwrap_err(), Hold::Paused);
+        assert_eq!(decide(&sug("a.wav", "Music", false), &on, &[], OPEN).unwrap_err(), Hold::NotAutomatic);
     }
 
     #[test]
     fn private_files_and_warning_signs_always_wait() {
         let on = [rule("pdf", "Scans", true)];
-        assert_eq!(decide(&sug("passport.pdf", "Scans", true), &on, &[]).unwrap_err(), Hold::Private);
+        assert_eq!(decide(&sug("passport.pdf", "Scans", true), &on, &[], OPEN).unwrap_err(), Hold::Private);
         let sig = guardian::signals_for("setup.exe", b"MZ");
         let on = [rule("exe", "Installers", true)];
-        assert_eq!(decide(&sug("setup.exe", "Installers", false), &on, &sig).unwrap_err(), Hold::WarningSigns);
+        assert_eq!(decide(&sug("setup.exe", "Installers", false), &on, &sig, OPEN).unwrap_err(), Hold::WarningSigns);
     }
 
     #[test]
     fn rule_must_be_what_chose_the_folder() {
         let on = [rule("pdf", "Scans", true)];
-        assert_eq!(decide(&sug("a.pdf", "Personal/Government IDs", false), &on, &[]).unwrap_err(), Hold::NotAutomatic);
+        assert_eq!(decide(&sug("a.pdf", "Personal/Government IDs", false), &on, &[], OPEN).unwrap_err(), Hold::NotAutomatic);
     }
 
     #[test]

@@ -32,3 +32,12 @@ describe("activity log", () => {
     expect(pipDidToday([{ ...base, at: today, actor: "you" }], now)).toBe(false);
   });
 });
+
+import { minutesUntilTomorrow } from "./activity";
+
+describe("pause until tomorrow", () => {
+  it("counts to 6 am the next day", () => {
+    expect(minutesUntilTomorrow(new Date(2026, 11, 14, 22, 0))).toBe(8 * 60);
+    expect(minutesUntilTomorrow(new Date(2026, 11, 14, 2, 0))).toBe(28 * 60);
+  });
+});

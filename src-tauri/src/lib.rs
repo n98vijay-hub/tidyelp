@@ -15,6 +15,7 @@ use tidyelp_core::planner::{self, Plan, PlanInput};
 use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
 use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, TaskHub, TaskId, TaskKind, TaskMessage};
 use tidyelp_core::activity::{self, Activity, Actor, Kind as ActKind};
+use tidyelp_core::{jobs, policy};
 use tidyelp_core::{antivirus, autopilot, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 mod pipwin;
@@ -504,7 +505,7 @@ fn autopilot_status(
         .unwrap_or_default();
     let watching = digest_state.0.lock().map(|s| s.watch_downloads).unwrap_or(false);
     Ok(AutopilotStatus {
-        paused: autopilot::paused(&store),
+        paused: autopilot::paused(&store, now),
         left_today: autopilot::left_today(&store, now),
         daily_limit: autopilot::DAILY_LIMIT,
         waiting,
@@ -552,6 +553,78 @@ fn record_disks(app: &tauri::AppHandle) {
 }
 
 // ---- History and undo ----
+
+#[derive(Serialize)]
+struct Autonomy {
+    level: policy::Level,
+    pause: policy::Pause,
+    left_today: usize,
+    daily_limit: usize,
+    /// Every job Pip knows, with the most it may ever do alone.
+    jobs: Vec<JobView>,
+}
+
+#[derive(Serialize)]
+struct JobView {
+    job: jobs::Job,
+    describe: &'static str,
+    ceiling: jobs::Tier,
+}
+
+#[tauri::command(async)]
+fn get_autonomy(state: tauri::State<Store>) -> Result<Autonomy, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    Ok(Autonomy {
+        level: policy::level(&store),
+        pause: policy::pause(&store, now),
+        left_today: autopilot::left_today(&store, now),
+        daily_limit: policy::DAILY_LIMIT,
+        jobs: jobs::ALL.into_iter().map(|job| JobView { job, describe: job.describe(), ceiling: job.ceiling() }).collect(),
+    })
+}
+
+/// Changes the autonomy level. Only the user's click in the main window calls this.
+#[tauri::command(async)]
+fn set_autonomy_level(level: policy::Level, state: tauri::State<Store>) -> Result<(), String> {
+    let store = db(&state)?;
+    policy::set_level(&store, level)?;
+    let words = match level {
+        policy::Level::HandsOn => "You chose Hands-on: Pip asks before everything",
+        policy::Level::Helper => "You chose Helper: Pip does only the jobs you switched on",
+        policy::Level::Autopilot => "You chose Autopilot: Pip does the jobs you switched on and offers to take on more sooner",
+    };
+    log(&store, Activity::new(ActKind::Did, Actor::You, "level", words));
+    Ok(())
+}
+
+/// Pauses everything Pip does on its own. `minutes` 0 = until turned back on;
+/// `resume` true = run again now.
+#[tauri::command(async)]
+fn pause_pip(minutes: i64, resume: bool, state: tauri::State<Store>, ap: tauri::State<AutopilotState>) -> Result<policy::Pause, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    let p = if resume {
+        policy::Pause::Running
+    } else if minutes > 0 {
+        policy::Pause::Until { at: now + minutes.min(7 * 24 * 60) * 60 }
+    } else {
+        policy::Pause::UntilResumed
+    };
+    policy::set_pause(&store, p)?;
+    let words = match p {
+        policy::Pause::Running => "You let Pip carry on".to_string(),
+        policy::Pause::UntilResumed => "You paused Pip until you turn it back on".to_string(),
+        policy::Pause::Until { .. } if minutes <= 60 => format!("You paused Pip for {minutes} minutes"),
+        policy::Pause::Until { .. } => format!("You paused Pip for {} hours", minutes / 60),
+    };
+    log(&store, Activity::new(ActKind::Did, Actor::You, "pause", words));
+    drop(store);
+    if p != policy::Pause::Running && let Ok(mut q) = ap.0.lock() {
+        q.clear();
+    }
+    Ok(p)
+}
 
 /// The activity log, newest first.
 #[tauri::command(async)]
@@ -1011,10 +1084,11 @@ struct AutopilotState(Mutex<autopilot::Queue>);
 /// Splits new downloads into those an automatic rule will file (with where)
 /// and the rest, which wait for the user as before.
 fn autopilot_split(app: &tauri::AppHandle, ready: &[PathBuf]) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {
-    let (rules, paused, undone) = match app.state::<Store>().0.lock() {
+    let now = tidyelp_core::db::now();
+    let (rules, gate, undone) = match app.state::<Store>().0.lock() {
         Ok(d) => (
             d.rules().unwrap_or_default(),
-            autopilot::paused(&d),
+            autopilot::Gate::read(&d, now),
             ready.iter().map(|p| autopilot::was_undone(&d, p)).collect::<Vec<_>>(),
         ),
         Err(_) => return (Vec::new(), ready.to_vec()),
@@ -1023,7 +1097,7 @@ fn autopilot_split(app: &tauri::AppHandle, ready: &[PathBuf]) -> (Vec<(PathBuf, 
     let mut manual = Vec::new();
     for (p, undone) in ready.iter().zip(undone) {
         let s = organizer::classify(p, &rules);
-        let ok = !paused && !undone && autopilot::decide(&s, &rules, &tidyelp_core::guardian::signals(p)).is_ok();
+        let ok = !undone && autopilot::decide(&s, &rules, &tidyelp_core::guardian::signals(p), gate).is_ok();
         if ok {
             auto.push((p.clone(), s.destination));
         } else {
@@ -1370,6 +1444,9 @@ pub fn run() {
             set_rule_auto,
             activity_log,
             undo_pip_today,
+            get_autonomy,
+            set_autonomy_level,
+            pause_pip,
             autopilot_status,
             set_autopilot_paused,
             decline_rule,

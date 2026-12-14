@@ -42,3 +42,16 @@ export function pipDidToday(list: Activity[], now = new Date()): boolean {
   const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
   return list.some((a) => a.actor === "pip" && a.kind === "did" && a.undoable && a.at >= midnight);
 }
+
+/** Minutes from `now` until 6 in the morning tomorrow, local time. */
+export function minutesUntilTomorrow(now = new Date()): number {
+  const t = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 6, 0);
+  return Math.max(1, Math.round((t.getTime() - now.getTime()) / 60000));
+}
+
+export const TIER_WORDS: Record<string, string> = {
+  watch: "Only looks",
+  do_and_tell: "Can do it alone if you say so",
+  prepare_and_ask: "Always asks first",
+  never_alone: "Asks every time, item by item",
+};

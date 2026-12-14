@@ -126,3 +126,5 @@ button, input, select { font: inherit; }
 .auto-toggle { display: flex; gap: 6px; align-items: center; font-size: 13px; color: #0f7b6c; margin-top: 4px; }
 .row.filters button:not(.link):not(.primary) { background: #fffbf5; color: var(--teal); border: 2px solid var(--line); padding: 6px 12px; }
 .row.filters button[aria-pressed="true"]:not(.link):not(.primary) { background: var(--teal); color: #fff; border-color: var(--teal); }
+.row.level { flex-wrap: nowrap; align-items: flex-start; margin-bottom: 6px; }
+.row.level input { margin-top: 4px; }
