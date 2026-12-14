@@ -15,7 +15,7 @@ use tidyelp_core::planner::{self, Plan, PlanInput};
 use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
 use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, TaskHub, TaskId, TaskKind, TaskMessage};
 use tidyelp_core::activity::{self, Activity, Actor, Kind as ActKind};
-use tidyelp_core::{jobs, policy, trust};
+use tidyelp_core::{jobs, policy, tidy, trust};
 use tidyelp_core::{antivirus, autopilot, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
 mod pipwin;
@@ -87,7 +87,14 @@ fn documents_folder(done: &actions::Done) -> Option<String> {
 fn demote_undone(store: &tidyelp_core::db::Db, entries: &[Entry]) {
     let now = tidyelp_core::db::now();
     for e in entries.iter().filter(|e| e.source.as_deref() == Some(autopilot::SOURCE)) {
-        let _ = trust::demote(store, &file_name_of(&e.src), now);
+        if e.op == "trash" {
+            // An installer Pip trashed on its own: that job goes back to asking.
+            if tidy::installers_auto(store) {
+                let _ = tidy::set_installers_auto(store, false, now);
+            }
+        } else {
+            let _ = trust::demote(store, &file_name_of(&e.src), now);
+        }
     }
 }
 
@@ -1056,6 +1063,121 @@ fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
 /// Checks once a minute whether the morning update is due. After a failure
 /// (no notification permission, a scan error) it waits before trying again,
 /// instead of rebuilding the update every minute.
+/// Today's tidy, waiting for the user's one tap. Taken (used up) when approved.
+struct TidyState(Mutex<Option<tidy::Bundle>>);
+
+/// Scans for today's tidy, lets Pip trash old installers if the user allowed
+/// it, and keeps the rest for the user's approval. Never deletes anything.
+fn prepare_tidy(app: &tauri::AppHandle) -> Result<Option<tidy::Bundle>, String> {
+    let downloads = downloads_dir().ok();
+    let report = storage::analyze(&user_folders(), downloads.as_deref(), 30 * DAY, 1024 * 1024 * 1024);
+    let (temp, temp_bytes) = problems::old_temp_files(&std::env::temp_dir(), 7 * DAY);
+    let now = tidyelp_core::db::now();
+    let store = app.state::<Store>();
+    let d = store.0.lock().map_err(|e| e.to_string())?;
+    let view = actions::register_storage(&d, &report)?;
+    let mut bundle = tidy::build(&view, (temp.len(), temp_bytes), now);
+    // Anything left over (daily limit) comes back in tomorrow's tidy.
+    if let Some(out) = tidy::run_auto_installers(&d, &bundle, &user_folders(), now)?
+        && out.moved > 0
+    {
+        bundle.installer_ids.clear();
+        bundle.installer_bytes = 0;
+    }
+    let bundle = (!bundle.is_empty()).then_some(bundle);
+    if let Some(b) = &bundle {
+        let words = format!("Found {} to tidy ({} in all). Waiting for your OK", b.words(), tidy::size(b.total_bytes()));
+        log(&d, Activity::new(ActKind::Asked, Actor::Pip, "daily-tidy", words).at(now));
+    }
+    drop(d);
+    if let Ok(mut t) = app.state::<TidyState>().0.lock() {
+        *t = bundle.clone();
+    }
+    Ok(bundle)
+}
+
+#[derive(Serialize)]
+struct TidyView {
+    bundle: Option<tidy::Bundle>,
+    words: Option<String>,
+    /// Pip asks whether it may trash old installers on its own.
+    installer_offer: Option<String>,
+    installers_auto: bool,
+}
+
+fn tidy_view(app: &tauri::AppHandle) -> Result<TidyView, String> {
+    let bundle = app.state::<TidyState>().0.lock().map_err(|e| e.to_string())?.clone();
+    let store = app.state::<Store>();
+    let d = store.0.lock().map_err(|e| e.to_string())?;
+    Ok(TidyView {
+        words: bundle.as_ref().map(|b| format!("{} ({} in all)", b.words(), tidy::size(b.total_bytes()))),
+        bundle,
+        installer_offer: tidy::installer_offer(&d, policy::level(&d), tidyelp_core::db::now()),
+        installers_auto: tidy::installers_auto(&d),
+    })
+}
+
+#[tauri::command(async)]
+fn tidy_today(app: tauri::AppHandle) -> Result<TidyView, String> {
+    tidy_view(&app)
+}
+
+/// The user asked Pip to look for things to tidy now.
+#[tauri::command(async)]
+fn check_tidy_now(app: tauri::AppHandle) -> Result<TidyView, String> {
+    prepare_tidy(&app)?;
+    tidy_view(&app)
+}
+
+#[derive(Serialize)]
+struct TidyDone {
+    moved: usize,
+    moved_bytes: u64,
+    skipped: usize,
+}
+
+/// One tap: moves exactly today's tidy list to the Trash. The list is used up,
+/// so the same approval can't run twice.
+#[tauri::command(async)]
+fn approve_tidy(app: tauri::AppHandle) -> Result<TidyDone, String> {
+    let bundle = app.state::<TidyState>().0.lock().map_err(|e| e.to_string())?.take().ok_or("There's nothing waiting to tidy. Ask Pip to check again.")?;
+    let store = app.state::<Store>();
+    let d = store.0.lock().map_err(|e| e.to_string())?;
+    let ids: Vec<i64> = bundle.installer_ids.iter().chain(&bundle.copy_ids).copied().collect();
+    let mut done = TidyDone { moved: 0, moved_bytes: 0, skipped: 0 };
+    let mut batch = None;
+    if !ids.is_empty() {
+        let out = actions::trash_items(&d, &ids, &user_folders())?;
+        done.moved += out.moved;
+        done.moved_bytes += out.moved_bytes;
+        done.skipped += out.skipped.len();
+        batch = Some(out.batch);
+    }
+    if bundle.temp_files > 0 {
+        let temp = std::env::temp_dir();
+        let (files, _) = problems::old_temp_files(&temp, 7 * DAY);
+        let out = actions::trash_paths(&d, &files, std::slice::from_ref(&temp))?;
+        done.moved += out.moved;
+        done.moved_bytes += out.moved_bytes;
+    }
+    let now = tidyelp_core::db::now();
+    tidy::note_approved(&d, !bundle.installer_ids.is_empty(), now)?;
+    let words = format!("You approved today's tidy: {} file{} ({}) moved to the Trash", done.moved, if done.moved == 1 { "" } else { "s" }, tidy::size(done.moved_bytes));
+    log(&d, Activity::new(ActKind::Did, Actor::You, "daily-tidy", words).files(done.moved, done.moved_bytes).batch(batch).at(now));
+    Ok(done)
+}
+
+/// Yes or no to letting Pip trash old installers on its own (also "stop doing it").
+#[tauri::command(async)]
+fn set_installers_auto(yes: bool, app: tauri::AppHandle) -> Result<TidyView, String> {
+    {
+        let store = app.state::<Store>();
+        let d = store.0.lock().map_err(|e| e.to_string())?;
+        tidy::set_installers_auto(&d, yes, tidyelp_core::db::now())?;
+    }
+    tidy_view(&app)
+}
+
 fn start_digest_timer(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut last_failure: Option<digest::Failure> = None;
@@ -1067,6 +1189,13 @@ fn start_digest_timer(app: tauri::AppHandle) {
                 record_disks(&app);
                 disks_recorded = today.clone();
             }
+            let tidied = app.state::<Store>().0.lock().ok().and_then(|d| d.pref("tidy.day").ok().flatten());
+            if tidied.as_deref() != Some(today.as_str()) {
+                if let Ok(d) = app.state::<Store>().0.lock() {
+                    let _ = d.set_pref("tidy.day", Some(&today));
+                }
+                let _ = prepare_tidy(&app);
+            }
             let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
                 + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
             let due = app
@@ -1077,7 +1206,14 @@ fn start_digest_timer(app: tauri::AppHandle) {
                 .unwrap_or(false)
                 && digest::may_retry(last_failure.as_ref(), &today, minutes);
             if due {
-                match build_digest(user_name(&app).as_deref()).and_then(|d| notify(&app, &d)) {
+                let tidy_words = app.state::<TidyState>().0.lock().ok().and_then(|t| t.as_ref().map(|b| b.words()));
+                let digest = build_digest(user_name(&app).as_deref()).map(|mut d| {
+                    if let Some(w) = tidy_words {
+                        d.body.push_str(&format!(" Today's tidy is ready: {w}. One tap in Tidyelp to approve."));
+                    }
+                    d
+                });
+                match digest.and_then(|d| notify(&app, &d)) {
                     Ok(()) => {
                         last_failure = None;
                         if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
@@ -1448,6 +1584,7 @@ pub fn run() {
             app.manage(Store(Mutex::new(store)));
             app.manage(DigestSettings(Mutex::new(settings)));
             app.manage(PlanState(Mutex::new(None)));
+            app.manage(TidyState(Mutex::new(None)));
             app.manage(AutopilotState(Mutex::new(autopilot::Queue::default())));
             app.manage(TaskState(Mutex::new(Tasks {
                 hub: TaskHub::new(WindowSink(handle.clone())),
@@ -1499,6 +1636,10 @@ pub fn run() {
             pause_pip,
             autonomy_offers,
             answer_offer,
+            tidy_today,
+            check_tidy_now,
+            approve_tidy,
+            set_installers_auto,
             autopilot_status,
             set_autopilot_paused,
             decline_rule,

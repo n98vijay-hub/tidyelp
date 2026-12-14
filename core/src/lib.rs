@@ -26,3 +26,4 @@ pub mod activity;
 pub mod jobs;
 pub mod policy;
 pub mod trust;
+pub mod tidy;

@@ -287,6 +287,45 @@ export async function answerOffer(o: Offer, yes: boolean): Promise<Offer[]> {
   return sampleOffers;
 }
 
+export type TidyBundle = {
+  made_at: number;
+  installer_ids: number[];
+  copy_ids: number[];
+  installer_bytes: number;
+  copy_bytes: number;
+  temp_files: number;
+  temp_bytes: number;
+};
+export type TidyView = { bundle: TidyBundle | null; words: string | null; installer_offer: string | null; installers_auto: boolean };
+export type TidyDone = { moved: number; moved_bytes: number; skipped: number };
+
+let sampleTidy: TidyView = {
+  bundle: { made_at: Date.now() / 1000, installer_ids: [1, 2], copy_ids: [3], installer_bytes: 900e6, copy_bytes: 20e6, temp_files: 40, temp_bytes: 300e6 },
+  words: "2 old installers (858 MB), 1 extra copy (19 MB) and old temporary files (286 MB) (1.1 GB in all)",
+  installer_offer: null,
+  installers_auto: false,
+};
+
+export async function tidyToday(): Promise<TidyView> {
+  return inTauri ? invoke("tidy_today") : sampleTidy;
+}
+
+export async function checkTidyNow(): Promise<TidyView> {
+  return inTauri ? invoke("check_tidy_now") : sampleTidy;
+}
+
+export async function approveTidy(): Promise<TidyDone> {
+  if (inTauri) return invoke("approve_tidy");
+  sampleTidy = { ...sampleTidy, bundle: null, words: null };
+  return { moved: 43, moved_bytes: 1.2e9, skipped: 0 };
+}
+
+export async function setInstallersAuto(yes: boolean): Promise<TidyView> {
+  if (inTauri) return invoke("set_installers_auto", { yes });
+  sampleTidy = { ...sampleTidy, installer_offer: null, installers_auto: yes };
+  return sampleTidy;
+}
+
 export async function history(): Promise<Entry[]> {
   return inTauri ? invoke("history") : sampleHistory;
 }

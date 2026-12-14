@@ -379,7 +379,7 @@ impl Db {
     /// so undoing doesn't give Autopilot more moves.
     pub fn moves_by_since(&self, source: &str, since: i64) -> Result<usize> {
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM journal WHERE source = ?1 AND op = 'move' AND status IN ('done', 'undone') AND created_at >= ?2",
+            "SELECT COUNT(*) FROM journal WHERE source = ?1 AND op IN ('move', 'trash') AND status IN ('done', 'undone') AND created_at >= ?2",
             params![source, since],
             |r| r.get(0),
         )?;

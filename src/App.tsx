@@ -1,7 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   applyFix, fileItem, trashDownload, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
-  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, Autonomy, getAutonomy, Offer, autonomyOffers, answerOffer, setAutonomyLevel, pausePip, Level, DigestSettings, getDigestSettings,
+  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, Autonomy, getAutonomy, Offer, autonomyOffers, answerOffer, TidyView, tidyToday, checkTidyNow, approveTidy, setInstallersAuto, setAutonomyLevel, pausePip, Level, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
@@ -16,6 +16,7 @@ import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
 import { ActivityPanel } from "./activityPanel";
 import { AutonomyPanel } from "./autonomyPanel";
+import { TidyPanel } from "./tidyPanel";
 import { AutopilotPanel, DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
@@ -57,6 +58,7 @@ export default function App() {
   const [diary, setDiary] = useState<Activity[]>([]);
   const [autonomy, setAutonomy] = useState<Autonomy | null>(null);
   const [offers, setOffers] = useState<Offer[]>([]);
+  const [tidy, setTidy] = useState<TidyView | null>(null);
   const [problems, setProblems] = useState<Problem[] | null>(null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [draft, setDraft] = useState("");
@@ -202,7 +204,39 @@ export default function App() {
     activityLog().then(setDiary).catch(() => {});
     getAutonomy().then(setAutonomy).catch(() => {});
     autonomyOffers().then(setOffers).catch(() => {});
+    tidyToday().then(setTidy).catch(() => {});
   }
+
+  async function tidyAction(work: () => Promise<string>) {
+    setBusy(true);
+    try {
+      say(await work());
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
+  }
+
+  const approveToday = () =>
+    tidyAction(async () => {
+      const r = await approveTidy();
+      return r.moved === 0
+        ? "Nothing needed moving after all."
+        : `Done. ${r.moved} file${r.moved === 1 ? "" : "s"} went to the Trash${r.skipped ? `, ${r.skipped} had changed so I left them` : ""}. Undo is in Pip's diary.`;
+    });
+  const checkTidy = () =>
+    tidyAction(async () => {
+      const v = await checkTidyNow();
+      setTidy(v);
+      return v.words ? `I found ${v.words}.` : "Nothing to tidy right now.";
+    });
+  const answerInstallers = (yes: boolean) =>
+    tidyAction(async () => {
+      setTidy(await setInstallersAuto(yes));
+      return yes ? "Okay. I'll move old installers to the Trash on my own, and tell you each time." : "Okay, I'll ask first.";
+    });
 
   async function answer(o: Offer, yes: boolean) {
     setBusy(true);
@@ -845,6 +879,10 @@ export default function App() {
           />
 
           <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} onAuto={changeRuleAuto} />
+
+          {tidy && (
+            <TidyPanel view={tidy} onApprove={approveToday} onReview={() => runJob("storage")} onCheck={checkTidy} onInstallers={answerInstallers} busy={busy} />
+          )}
 
           {autonomy && <AutonomyPanel autonomy={autonomy} offers={offers} onAnswer={answer} onLevel={changeLevel} onPause={pauseOrResume} busy={busy} />}
 
