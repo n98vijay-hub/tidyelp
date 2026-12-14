@@ -18,6 +18,7 @@ use tidyelp_core::activity::{self, Activity, Actor, Kind as ActKind};
 use tidyelp_core::{jobs, policy, tidy, trust};
 use tidyelp_core::{antivirus, autopilot, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
+mod idle;
 mod pipwin;
 mod power;
 
@@ -96,6 +97,25 @@ fn demote_undone(store: &tidyelp_core::db::Db, entries: &[Entry]) {
             let _ = trust::demote(store, &file_name_of(&e.src), now);
         }
     }
+}
+
+/// What the computer is doing now, for policy::good_time.
+fn conditions() -> policy::Conditions {
+    let p = power::status();
+    policy::Conditions {
+        idle_secs: idle::idle_secs(),
+        on_battery: p.on_battery,
+        battery_percent: p.percent,
+        fullscreen: pipwin::fullscreen_now(),
+    }
+}
+
+/// A sentence about free space, if it's under Pip's target or filling fast.
+fn space_note(store: &tidyelp_core::db::Db, tidy_bytes: u64) -> Option<String> {
+    let status = system::status().ok()?;
+    let disk = status.disks.iter().max_by(|a, b| a.total_gb.total_cmp(&b.total_gb))?;
+    let days_left = store.disk_history(30).ok().and_then(|d| care::forecast(&d)).map(|f| f.days_left);
+    tidy::space_note(disk.total_gb, disk.free_gb, tidy_bytes, days_left)
 }
 
 fn size_words(bytes: u64) -> String {
@@ -453,8 +473,13 @@ fn pip_context(state: tauri::State<Store>) -> Result<context::Context, String> {
             }
         })
         .collect();
-    let days = db(&state)?.disk_history(14).map_err(|e| e.to_string())?;
-    Ok(context::build(&files, &days))
+    let store = db(&state)?;
+    let days = store.disk_history(14).map_err(|e| e.to_string())?;
+    let mut c = context::build(&files, &days);
+    if let Some(line) = activity::summary_since(&store, tidyelp_core::db::now() - 24 * 3600) {
+        c.lines.insert(0, line);
+    }
+    Ok(c)
 }
 
 // ---- Filing rules ----
@@ -1086,7 +1111,11 @@ fn prepare_tidy(app: &tauri::AppHandle) -> Result<Option<tidy::Bundle>, String> 
     }
     let bundle = (!bundle.is_empty()).then_some(bundle);
     if let Some(b) = &bundle {
-        let words = format!("Found {} to tidy ({} in all). Waiting for your OK", b.words(), tidy::size(b.total_bytes()));
+        let mut words = format!("Found {} to tidy ({} in all). Waiting for your OK.", b.words(), tidy::size(b.total_bytes()));
+        if let Some(note) = space_note(&d, b.total_bytes()) {
+            words.push(' ');
+            words.push_str(&note);
+        }
         log(&d, Activity::new(ActKind::Asked, Actor::Pip, "daily-tidy", words).at(now));
     }
     drop(d);
@@ -1103,17 +1132,21 @@ struct TidyView {
     /// Pip asks whether it may trash old installers on its own.
     installer_offer: Option<String>,
     installers_auto: bool,
+    /// Free space under Pip's target, or filling fast.
+    space_note: Option<String>,
 }
 
 fn tidy_view(app: &tauri::AppHandle) -> Result<TidyView, String> {
     let bundle = app.state::<TidyState>().0.lock().map_err(|e| e.to_string())?.clone();
     let store = app.state::<Store>();
     let d = store.0.lock().map_err(|e| e.to_string())?;
+    let bundle_bytes = bundle.as_ref().map_or(0, |b| b.total_bytes());
     Ok(TidyView {
         words: bundle.as_ref().map(|b| format!("{} ({} in all)", b.words(), tidy::size(b.total_bytes()))),
         bundle,
         installer_offer: tidy::installer_offer(&d, policy::level(&d), tidyelp_core::db::now()),
         installers_auto: tidy::installers_auto(&d),
+        space_note: space_note(&d, bundle_bytes),
     })
 }
 
@@ -1190,7 +1223,8 @@ fn start_digest_timer(app: tauri::AppHandle) {
                 disks_recorded = today.clone();
             }
             let tidied = app.state::<Store>().0.lock().ok().and_then(|d| d.pref("tidy.day").ok().flatten());
-            if tidied.as_deref() != Some(today.as_str()) {
+            // The scan is heavy: only while the user is away, plugged in or charged, no fullscreen app.
+            if tidied.as_deref() != Some(today.as_str()) && policy::good_time(conditions(), true).is_ok() {
                 if let Ok(d) = app.state::<Store>().0.lock() {
                     let _ = d.set_pref("tidy.day", Some(&today));
                 }
@@ -1207,7 +1241,12 @@ fn start_digest_timer(app: tauri::AppHandle) {
                 && digest::may_retry(last_failure.as_ref(), &today, minutes);
             if due {
                 let tidy_words = app.state::<TidyState>().0.lock().ok().and_then(|t| t.as_ref().map(|b| b.words()));
+                let diary = app.state::<Store>().0.lock().ok().and_then(|d| activity::summary_since(&d, tidyelp_core::db::now() - 24 * 3600));
                 let digest = build_digest(user_name(&app).as_deref()).map(|mut d| {
+                    if let Some(s) = diary {
+                        d.body.push(' ');
+                        d.body.push_str(&s);
+                    }
                     if let Some(w) = tidy_words {
                         d.body.push_str(&format!(" Today's tidy is ready: {w}. One tap in Tidyelp to approve."));
                     }
@@ -1295,6 +1334,11 @@ fn autopilot_split(app: &tauri::AppHandle, ready: &[PathBuf]) -> (Vec<(PathBuf, 
 
 /// Files the downloads whose minute is up, each checked again first.
 fn run_autopilot(app: &tauri::AppHandle, quiet: bool) {
+    // Filing one file is light, but not during a game, a presentation or on a low battery.
+    // Files stay in the queue and go when the moment is right.
+    if policy::good_time(conditions(), false).is_err() {
+        return;
+    }
     let now = tidyelp_core::db::now();
     let due = app.state::<AutopilotState>().0.lock().map(|mut q| q.take_due(now)).unwrap_or_default();
     if due.is_empty() {

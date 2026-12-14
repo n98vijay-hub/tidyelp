@@ -75,6 +75,32 @@ pub fn size(bytes: u64) -> String {
     if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{:.0} MB", mb.max(1.0)) }
 }
 
+/// The free space Pip aims to keep: 15% of the disk or 20 GB, whichever is smaller.
+pub fn free_space_target(total_gb: f64) -> f64 {
+    (total_gb * 0.15).min(20.0)
+}
+
+/// A sentence about free space when it matters: below Pip's target, or a
+/// forecast of the disk filling within 30 days. None when all is well.
+pub fn space_note(total_gb: f64, free_gb: f64, tidy_bytes: u64, days_left: Option<u32>) -> Option<String> {
+    let target = free_space_target(total_gb);
+    let tidy_gb = tidy_bytes as f64 / 1_073_741_824.0;
+    let below = free_gb < target;
+    let soon = days_left.filter(|d| *d <= 30);
+    if !below && soon.is_none() {
+        return None;
+    }
+    let mut s = if below {
+        format!("Free space is {free_gb:.1} GB, under the {target:.0} GB Pip aims to keep.")
+    } else {
+        format!("At this rate the disk fills in about {} days.", soon.unwrap_or(0))
+    };
+    if tidy_gb >= 0.1 {
+        s.push_str(&format!(" Today's tidy frees {tidy_gb:.1} GB."));
+    }
+    Some(s)
+}
+
 /// Builds today's tidy from a fresh storage scan: every installer older than
 /// 30 days, and every copy of a duplicate except the suggested one to keep.
 /// Large files are never in it: only the user decides about those.
@@ -222,6 +248,17 @@ mod tests {
         assert!(!b.copy_ids.contains(&5) && !b.installer_ids.contains(&5));
         assert_eq!(b.words(), "2 old installers (1 MB), 1 extra copy (1 MB) and old temporary files (1 MB)");
         assert!(build(&SpaceView::default(), (0, 0), 0).is_empty());
+    }
+
+    #[test]
+    fn space_note_only_when_it_matters() {
+        assert_eq!(free_space_target(500.0), 20.0);
+        assert_eq!(free_space_target(100.0), 15.0);
+        assert_eq!(space_note(500.0, 100.0, 0, None), None);
+        assert_eq!(space_note(500.0, 100.0, 0, Some(90)), None);
+        let low = space_note(100.0, 9.5, 2 * 1_073_741_824, None).unwrap();
+        assert_eq!(low, "Free space is 9.5 GB, under the 15 GB Pip aims to keep. Today's tidy frees 2.0 GB.");
+        assert!(space_note(500.0, 100.0, 0, Some(12)).unwrap().contains("12 days"));
     }
 
     #[test]

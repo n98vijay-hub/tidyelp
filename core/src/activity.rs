@@ -168,6 +168,39 @@ pub fn pip_batches_since(db: &Db, since: i64) -> Result<Vec<i64>, String> {
     Ok(batches.into_iter().filter(|b| db.batch_undoable(*b).unwrap_or(false)).collect())
 }
 
+/// One sentence about what Pip did on its own since `since`, for the morning
+/// update and Pip's greeting. None if there is nothing to say.
+pub fn summary_since(db: &Db, since: i64) -> Option<String> {
+    let list = db.activities(500).ok()?;
+    let recent = list.iter().filter(|a| a.at >= since && a.actor == Actor::Pip);
+    let (mut did, mut held, mut would) = (0i64, 0usize, 0usize);
+    for a in recent {
+        match a.kind {
+            Kind::Did => did += a.count.max(0),
+            Kind::Held => held += 1,
+            Kind::WouldHave => would += 1,
+            _ => {}
+        }
+    }
+    let plural = |n: i64| if n == 1 { "" } else { "s" };
+    let mut parts = Vec::new();
+    if did > 0 {
+        parts.push(format!("handled {did} file{} on its own", plural(did)));
+    }
+    if held > 0 {
+        parts.push(format!("left {held} thing{} for you", plural(held as i64)));
+    }
+    if would > 0 {
+        parts.push(format!("noted {would} try-out file{}", plural(would as i64)));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let last = parts.pop()?;
+    let joined = if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) };
+    Some(format!("Since yesterday Pip {joined}."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +234,17 @@ mod tests {
         let db = Db::in_memory().unwrap();
         record(&db, Activity::new(Kind::Noticed, Actor::Pip, "watch", "x".repeat(1000))).unwrap();
         assert_eq!(db.activities(1).unwrap()[0].summary.len(), 300);
+    }
+
+    #[test]
+    fn summary_counts_only_pips_own_work() {
+        let db = Db::in_memory().unwrap();
+        assert_eq!(summary_since(&db, 0), None);
+        record(&db, Activity::new(Kind::Did, Actor::Pip, "file-by-rule", "a").files(2, 0).at(100)).unwrap();
+        record(&db, Activity::new(Kind::Held, Actor::Pip, "file-by-rule", "b").at(100)).unwrap();
+        record(&db, Activity::new(Kind::Did, Actor::You, "file", "c").files(9, 0).at(100)).unwrap();
+        record(&db, Activity::new(Kind::Did, Actor::Pip, "file-by-rule", "old").files(5, 0).at(1)).unwrap();
+        assert_eq!(summary_since(&db, 50).unwrap(), "Since yesterday Pip handled 2 files on its own and left 1 thing for you.");
     }
 
     #[test]

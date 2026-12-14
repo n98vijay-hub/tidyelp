@@ -296,7 +296,7 @@ export type TidyBundle = {
   temp_files: number;
   temp_bytes: number;
 };
-export type TidyView = { bundle: TidyBundle | null; words: string | null; installer_offer: string | null; installers_auto: boolean };
+export type TidyView = { bundle: TidyBundle | null; words: string | null; installer_offer: string | null; installers_auto: boolean; space_note: string | null };
 export type TidyDone = { moved: number; moved_bytes: number; skipped: number };
 
 let sampleTidy: TidyView = {
@@ -304,6 +304,7 @@ let sampleTidy: TidyView = {
   words: "2 old installers (858 MB), 1 extra copy (19 MB) and old temporary files (286 MB) (1.1 GB in all)",
   installer_offer: null,
   installers_auto: false,
+  space_note: "Free space is 9.5 GB, under the 15 GB Pip aims to keep. Today's tidy frees 1.1 GB.",
 };
 
 export async function tidyToday(): Promise<TidyView> {

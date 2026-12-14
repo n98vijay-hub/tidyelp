@@ -162,10 +162,63 @@ pub fn decide(job: Job, f: Facts) -> Decision {
     Decision::Do
 }
 
+/// What the computer is doing right now. Unknown values (None) don't block.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Conditions {
+    /// Seconds since the last keyboard or mouse input.
+    pub idle_secs: Option<u64>,
+    pub on_battery: Option<bool>,
+    pub battery_percent: Option<u8>,
+    /// A fullscreen app, game or presentation is running.
+    pub fullscreen: bool,
+}
+
+/// How long the user must be away before Pip does heavy work (scans).
+pub const IDLE_SECS: u64 = 120;
+/// On battery, Pip waits unless the battery is above this.
+pub const MIN_BATTERY: u8 = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotNow {
+    Fullscreen,
+    LowBattery,
+    InUse,
+}
+
+/// Is now a good time for Pip's own work? `heavy` work (scans) also waits
+/// until the user has been away for `IDLE_SECS`. Light work (filing one
+/// file) only avoids fullscreen and a low battery.
+pub fn good_time(c: Conditions, heavy: bool) -> Result<(), NotNow> {
+    if c.fullscreen {
+        return Err(NotNow::Fullscreen);
+    }
+    if c.on_battery == Some(true) && c.battery_percent.is_some_and(|p| p <= MIN_BATTERY) {
+        return Err(NotNow::LowBattery);
+    }
+    if heavy && c.idle_secs.is_some_and(|s| s < IDLE_SECS) {
+        return Err(NotNow::InUse);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::jobs::ALL;
+
+    #[test]
+    fn good_time_waits_for_the_user() {
+        let away = Conditions { idle_secs: Some(600), ..Default::default() };
+        assert_eq!(good_time(away, true), Ok(()));
+        assert_eq!(good_time(Conditions { idle_secs: Some(5), ..away }, true), Err(NotNow::InUse));
+        assert_eq!(good_time(Conditions { idle_secs: Some(5), ..away }, false), Ok(()), "light work doesn't wait");
+        assert_eq!(good_time(Conditions { fullscreen: true, ..away }, false), Err(NotNow::Fullscreen));
+        let low = Conditions { on_battery: Some(true), battery_percent: Some(30), ..away };
+        assert_eq!(good_time(low, false), Err(NotNow::LowBattery));
+        assert_eq!(good_time(Conditions { on_battery: Some(false), ..low }, true), Ok(()), "plugged in");
+        assert_eq!(good_time(Conditions::default(), true), Ok(()), "unknown doesn't block");
+    }
 
     fn yes() -> Facts {
         Facts { level: Level::Helper, paused: false, standing_yes: true, left_today: 10, private: false, flagged: false }

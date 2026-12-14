@@ -13,6 +13,7 @@ export function TidyPanel(props: {
   return (
     <div className="card">
       <h2>Today's tidy</h2>
+      {view.space_note && <p className="hint">{view.space_note}</p>}
       {view.bundle && view.words ? (
         <>
           <p>
@@ -29,7 +30,7 @@ export function TidyPanel(props: {
         </>
       ) : (
         <div className="row">
-          <span className="grow hint">Nothing waiting. Pip looks once a day.</span>
+          <span className="grow hint">Nothing waiting. Pip looks once a day, while you're away from the computer.</span>
           <button type="button" className="link" disabled={props.busy} onClick={props.onCheck}>
             Check now
           </button>
