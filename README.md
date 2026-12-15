@@ -41,6 +41,8 @@ Status words: **Implemented** (built and tested), **Partially implemented** (wor
 | Pip's 3D body | Prototype | Built in code with the same joint names as the artist rig. The final model comes from a 3D artist ([brief](docs/pip/PIP_ARTIST_BRIEF.md)). |
 | Natural blinks, eye gaze, trunk reach | Implemented | On the stand-in; the artist model plugs into the same joints. |
 | File cards carried into folders | Partially implemented | Moves and trash. Duplicate links and a storage meter are planned. |
+| Desk scene | Implemented | Inbox, shelf of the real destination folders, paper carried by the trunk on a spring. A folder appears as "new" only when the engine made it. |
+| Autopilot | Implemented | Off unless you tick "Let Pip do this automatically" on a rule. Waits a minute, never moves private files, programs or files with warning signs, at most 50 moves a day, pause switch, Undo. A file you undo is never re-filed. |
 | Desktop Pip window | Partially implemented | Off by default. No file permissions, drag, click to open, hide for 1 hour, steps aside, hides for fullscreen apps on Windows. Mac and Linux have no fullscreen detection yet. Transparency needs checking on real Windows and Mac. |
 | Calm motion | Implemented | Follows the system's reduced-motion setting until you choose. |
 | Battery saver | Partially implemented | "Automatic" slows Pip on battery at 30% or less on Windows and Linux. On a Mac, pick "Battery saver" yourself. |

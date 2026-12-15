@@ -14,8 +14,11 @@ use tidyelp_core::rules::{self, Match, Rule};
 use tidyelp_core::planner::{self, Plan, PlanInput};
 use tidyelp_core::care::{self, CrashCount, Forecast, Growing, StartupItem};
 use tidyelp_core::tasks::{ApprovalId, EventSink, Source, StepOutcome, StepRef, TaskHub, TaskId, TaskKind, TaskMessage};
-use tidyelp_core::{antivirus, brain, cloud, context, digest, organizer, problems, storage, system, watch};
+use tidyelp_core::activity::{self, Activity, Actor, Kind as ActKind};
+use tidyelp_core::{jobs, policy, tidy, trust};
+use tidyelp_core::{antivirus, autopilot, brain, cloud, context, digest, organizer, problems, storage, system, watch};
 
+mod idle;
 mod pipwin;
 mod power;
 
@@ -53,11 +56,83 @@ fn folder_of(p: &std::path::Path) -> String {
     p.parent().map(file_name_of).unwrap_or_default()
 }
 
+/// Writes to the activity log. The log never stops real work.
+fn log(store: &tidyelp_core::db::Db, a: Activity) {
+    let _ = activity::record(store, a);
+}
+
+/// The journal batch an entry belongs to, so the log can offer its undo.
+fn batch_of(store: &tidyelp_core::db::Db, entry_id: i64) -> Option<i64> {
+    store.entry(entry_id).ok().flatten().map(|e| e.batch)
+}
+
+/// "Documents/Taxes" or "your private folder", never a private file's name.
+fn filed_words(done: &actions::Done, name: &str) -> String {
+    let private = filing_roots().ok().and_then(|r| r.private).zip(done.to.as_ref()).is_some_and(|(p, to)| to.starts_with(p));
+    let folder = done.to.as_deref().map(folder_of).unwrap_or_default();
+    if private {
+        "Filed a private document into your private folder".into()
+    } else {
+        format!("Filed {name} into {folder}")
+    }
+}
+
+/// The folder a filed file landed in, relative to Documents ("Finance/Taxes").
+fn documents_folder(done: &actions::Done) -> Option<String> {
+    let docs = filing_roots().ok()?.documents;
+    let rel = done.to.as_ref()?.parent()?.strip_prefix(&docs).ok()?;
+    Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+}
+
+/// After the user undid moves: any made by Autopilot send their rule back to asking.
+fn demote_undone(store: &tidyelp_core::db::Db, entries: &[Entry]) {
+    let now = tidyelp_core::db::now();
+    for e in entries.iter().filter(|e| e.source.as_deref() == Some(autopilot::SOURCE)) {
+        if e.op == "trash" {
+            // An installer Pip trashed on its own: that job goes back to asking.
+            if tidy::installers_auto(store) {
+                let _ = tidy::set_installers_auto(store, false, now);
+            }
+        } else {
+            let _ = trust::demote(store, &file_name_of(&e.src), now);
+        }
+    }
+}
+
+/// What the computer is doing now, for policy::good_time.
+fn conditions() -> policy::Conditions {
+    let p = power::status();
+    policy::Conditions {
+        idle_secs: idle::idle_secs(),
+        on_battery: p.on_battery,
+        battery_percent: p.percent,
+        fullscreen: pipwin::fullscreen_now(),
+    }
+}
+
+/// A sentence about free space, if it's under Pip's target or filling fast.
+fn space_note(store: &tidyelp_core::db::Db, tidy_bytes: u64) -> Option<String> {
+    let status = system::status().ok()?;
+    let disk = status.disks.iter().max_by(|a, b| a.total_gb.total_cmp(&b.total_gb))?;
+    let days_left = store.disk_history(30).ok().and_then(|d| care::forecast(&d)).map(|f| f.days_left);
+    tidy::space_note(disk.total_gb, disk.free_gb, tidy_bytes, days_left)
+}
+
+fn size_words(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
+}
+
 /// Opens a task for work the user just approved with a click in the window,
 /// and returns it ready for progress. The click is the approval; the hub
 /// still binds it to exactly these steps.
 fn approved_task(t: &mut Tasks, kind: TaskKind, summary: &str, steps: Vec<StepRef>) -> Result<TaskId, String> {
-    let task = t.hub.discover(kind, Source::User);
+    approved_task_from(t, kind, Source::User, summary, steps)
+}
+
+/// Same, for work approved ahead of time: a rule the user set to automatic.
+fn approved_task_from(t: &mut Tasks, kind: TaskKind, source: Source, summary: &str, steps: Vec<StepRef>) -> Result<TaskId, String> {
+    let task = t.hub.discover(kind, source);
     t.hub.understood(task, summary)?;
     t.hub.planned(task, steps.clone())?;
     let ids: Vec<i64> = steps.iter().map(|s| s.item).collect();
@@ -140,8 +215,14 @@ fn file_item(
     let store = db(&state)?;
     let name = actions::organize_path(&store, id).map(|p| file_name_of(&p)).unwrap_or_default();
     let mut t = tasks(&task_state)?;
-    let task = approved_task(&mut t, TaskKind::FileDownloads, "File one download", vec![StepRef { item: id, name }]).ok();
+    let task = approved_task(&mut t, TaskKind::FileDownloads, "File one download", vec![StepRef { item: id, name: name.clone() }]).ok();
     let result = actions::file_item(&store, id, folder.as_deref(), &downloads_dir()?, &filing_roots()?);
+    if let Ok(done) = &result {
+        log(&store, Activity::new(ActKind::Did, Actor::You, "file", filed_words(done, &name)).files(1, done.bytes).batch(batch_of(&store, done.entry_id)));
+        if let Some(folder) = documents_folder(done) {
+            let _ = trust::note_manual_filing(&store, &name, &folder);
+        }
+    }
     if let Some(task) = task {
         let outcome = match &result {
             Ok(done) => StepOutcome::Moved {
@@ -162,7 +243,12 @@ fn file_item(
 /// Trash, by scan ID. Journaled, so it shows in "What Pip did".
 #[tauri::command(async)]
 fn trash_download(id: i64, state: tauri::State<Store>) -> Result<actions::Done, String> {
-    actions::trash_download(&*db(&state)?, id, &downloads_dir()?)
+    let store = db(&state)?;
+    let name = actions::organize_path(&store, id).map(|p| file_name_of(&p)).unwrap_or_default();
+    let done = actions::trash_download(&store, id, &downloads_dir()?)?;
+    let words = format!("Moved {name} to the Trash, as you asked");
+    log(&store, Activity::new(ActKind::Did, Actor::You, "trash-download", words).files(1, done.bytes).batch(batch_of(&store, done.entry_id)));
+    Ok(done)
 }
 
 /// Checks one download with the computer's antivirus, by scan ID.
@@ -298,6 +384,9 @@ fn run_plan(
         let outcome = match actions::file_item_in(&store, step.item_id, Some(&step.folder), Some(batch), false, &downloads, &roots) {
             Ok(done) => {
                 out.filed += 1;
+                if let Some(folder) = documents_folder(&done) {
+                    let _ = trust::note_manual_filing(&store, &step.file_name, &folder);
+                }
                 StepOutcome::Moved {
                     item: step.item_id,
                     journal_entry: done.entry_id,
@@ -318,6 +407,13 @@ fn run_plan(
         let _ = t.hub.finish(task, Some(batch));
         t.by_batch.insert(batch, task);
     }
+    if out.filed > 0 || !out.failed.is_empty() {
+        let mut words = format!("You approved a plan: Pip filed {} file{}", out.filed, if out.filed == 1 { "" } else { "s" });
+        if !out.failed.is_empty() {
+            words.push_str(&format!(", {} couldn't be moved", out.failed.len()));
+        }
+        log(&store, Activity::new(ActKind::Did, Actor::You, "plan", words).files(out.filed, 0).batch(Some(batch)));
+    }
     Ok(out)
 }
 
@@ -337,7 +433,14 @@ fn undo_plan(batch: i64, state: tauri::State<Store>, task_state: tauri::State<Ta
     let store = db(&state)?;
     let mut t = tasks(&task_state)?;
     let task = t.by_batch.remove(&batch).filter(|task| t.hub.undo_started(*task, batch).is_ok());
+    let entries = store.batch_entries(batch).unwrap_or_default();
     let result = actions::undo_batch(&store, batch, &undo_roots());
+    if result.is_ok() {
+        demote_undone(&store, &entries);
+    }
+    if let Ok(r) = &result {
+        log(&store, Activity::new(ActKind::Undone, Actor::You, "undo", format!("You put back {} file{}", r.undone, if r.undone == 1 { "" } else { "s" })).files(r.undone, 0));
+    }
     if let Some(task) = task {
         match &result {
             Ok(r) => {
@@ -370,8 +473,13 @@ fn pip_context(state: tauri::State<Store>) -> Result<context::Context, String> {
             }
         })
         .collect();
-    let days = db(&state)?.disk_history(14).map_err(|e| e.to_string())?;
-    Ok(context::build(&files, &days))
+    let store = db(&state)?;
+    let days = store.disk_history(14).map_err(|e| e.to_string())?;
+    let mut c = context::build(&files, &days);
+    if let Some(line) = activity::summary_since(&store, tidyelp_core::db::now() - 24 * 3600) {
+        c.lines.insert(0, line);
+    }
+    Ok(c)
 }
 
 // ---- Filing rules ----
@@ -407,11 +515,81 @@ fn delete_rule(id: i64, state: tauri::State<Store>) -> Result<Vec<Rule>, String>
     store.rules().map_err(|e| e.to_string())
 }
 
+/// Lets a rule file matching downloads on its own, or stops it. Only the
+/// user's click in the main window calls this.
+#[tauri::command(async)]
+/// Files already waiting are checked again when due, so turning it off stops them too.
+fn set_rule_auto(id: i64, auto: bool, state: tauri::State<Store>) -> Result<Vec<Rule>, String> {
+    let store = db(&state)?;
+    if !store.set_rule_auto(id, auto).map_err(|e| e.to_string())? {
+        return Err("That rule doesn't exist any more".into());
+    }
+    let rules = store.rules().map_err(|e| e.to_string())?;
+    if let Some(r) = rules.iter().find(|r| r.id == id) {
+        let words = if auto {
+            format!("You let Pip file {} files into Documents/{} on its own", r.value, r.folder)
+        } else {
+            format!("Pip will ask again before filing {} files", r.value)
+        };
+        log(&store, Activity::new(ActKind::Did, Actor::You, "permission", words));
+    }
+    Ok(rules)
+}
+
+#[derive(Serialize)]
+struct AutopilotStatus {
+    paused: bool,
+    left_today: usize,
+    daily_limit: usize,
+    /// Files Pip will file soon, with seconds left.
+    waiting: Vec<(String, i64)>,
+    /// Autopilot needs the Downloads watcher.
+    watching: bool,
+}
+
+#[tauri::command(async)]
+fn autopilot_status(
+    state: tauri::State<Store>,
+    ap: tauri::State<AutopilotState>,
+    digest_state: tauri::State<DigestSettings>,
+) -> Result<AutopilotStatus, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    let waiting = ap
+        .0
+        .lock()
+        .map(|q| q.waiting().into_iter().map(|(p, t)| (file_name_of(&p), (t - now).max(0))).collect())
+        .unwrap_or_default();
+    let watching = digest_state.0.lock().map(|s| s.watch_downloads).unwrap_or(false);
+    Ok(AutopilotStatus {
+        paused: autopilot::paused(&store, now),
+        left_today: autopilot::left_today(&store, now),
+        daily_limit: autopilot::DAILY_LIMIT,
+        waiting,
+        watching,
+    })
+}
+
+#[tauri::command(async)]
+fn set_autopilot_paused(paused: bool, state: tauri::State<Store>, ap: tauri::State<AutopilotState>) -> Result<(), String> {
+    let store = db(&state)?;
+    store.set_pref(autopilot::PAUSED_PREF, paused.then_some("1")).map_err(|e| e.to_string())?;
+    log(&store, Activity::new(ActKind::Did, Actor::You, "pause", if paused { "You paused Autopilot" } else { "You turned Autopilot back on" }));
+    drop(store);
+    if paused && let Ok(mut q) = ap.0.lock() {
+        q.clear();
+    }
+    Ok(())
+}
+
 /// The user said no to a rule Pip offered; Pip won't offer it again.
 #[tauri::command(async)]
 fn decline_rule(kind: String, value: String, folder: String, state: tauri::State<Store>) -> Result<(), String> {
     let (kind, value, folder) = parse_rule(&kind, &value, &folder)?;
-    db(&state)?.decline_rule(kind, &value, &folder).map_err(|e| e.to_string())
+    let store = db(&state)?;
+    store.decline_rule(kind, &value, &folder).map_err(|e| e.to_string())?;
+    log(&store, Activity::new(ActKind::Declined, Actor::You, "rule", format!("You said no to a rule for {value} files, so Pip won't offer it again")));
+    Ok(())
 }
 
 // ---- Storage history ----
@@ -433,6 +611,121 @@ fn record_disks(app: &tauri::AppHandle) {
 
 // ---- History and undo ----
 
+#[derive(Serialize)]
+struct Autonomy {
+    level: policy::Level,
+    pause: policy::Pause,
+    left_today: usize,
+    daily_limit: usize,
+    /// Every job Pip knows, with the most it may ever do alone.
+    jobs: Vec<JobView>,
+}
+
+#[derive(Serialize)]
+struct JobView {
+    job: jobs::Job,
+    describe: &'static str,
+    ceiling: jobs::Tier,
+}
+
+#[tauri::command(async)]
+fn get_autonomy(state: tauri::State<Store>) -> Result<Autonomy, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    Ok(Autonomy {
+        level: policy::level(&store),
+        pause: policy::pause(&store, now),
+        left_today: autopilot::left_today(&store, now),
+        daily_limit: policy::DAILY_LIMIT,
+        jobs: jobs::ALL.into_iter().map(|job| JobView { job, describe: job.describe(), ceiling: job.ceiling() }).collect(),
+    })
+}
+
+/// Changes the autonomy level. Only the user's click in the main window calls this.
+#[tauri::command(async)]
+fn set_autonomy_level(level: policy::Level, state: tauri::State<Store>) -> Result<(), String> {
+    let store = db(&state)?;
+    policy::set_level(&store, level)?;
+    let words = match level {
+        policy::Level::HandsOn => "You chose Hands-on: Pip asks before everything",
+        policy::Level::Helper => "You chose Helper: Pip does only the jobs you switched on",
+        policy::Level::Autopilot => "You chose Autopilot: Pip does the jobs you switched on and offers to take on more sooner",
+    };
+    log(&store, Activity::new(ActKind::Did, Actor::You, "level", words));
+    Ok(())
+}
+
+/// Pauses everything Pip does on its own. `minutes` 0 = until turned back on;
+/// `resume` true = run again now.
+#[tauri::command(async)]
+fn pause_pip(minutes: i64, resume: bool, state: tauri::State<Store>, ap: tauri::State<AutopilotState>) -> Result<policy::Pause, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    let p = if resume {
+        policy::Pause::Running
+    } else if minutes > 0 {
+        policy::Pause::Until { at: now + minutes.min(7 * 24 * 60) * 60 }
+    } else {
+        policy::Pause::UntilResumed
+    };
+    policy::set_pause(&store, p)?;
+    let words = match p {
+        policy::Pause::Running => "You let Pip carry on".to_string(),
+        policy::Pause::UntilResumed => "You paused Pip until you turn it back on".to_string(),
+        policy::Pause::Until { .. } if minutes <= 60 => format!("You paused Pip for {minutes} minutes"),
+        policy::Pause::Until { .. } => format!("You paused Pip for {} hours", minutes / 60),
+    };
+    log(&store, Activity::new(ActKind::Did, Actor::You, "pause", words));
+    drop(store);
+    if p != policy::Pause::Running && let Ok(mut q) = ap.0.lock() {
+        q.clear();
+    }
+    Ok(p)
+}
+
+/// Offers to let a rule try out, or run on its own, earned by the user's own choices.
+#[tauri::command(async)]
+fn autonomy_offers(state: tauri::State<Store>) -> Result<Vec<trust::Offer>, String> {
+    let store = db(&state)?;
+    trust::offers(&store, policy::level(&store), tidyelp_core::db::now())
+}
+
+/// The user's answer to an offer. Only the user's click in the main window calls this.
+#[tauri::command(async)]
+fn answer_offer(rule_id: i64, kind: trust::OfferKind, yes: bool, state: tauri::State<Store>) -> Result<Vec<trust::Offer>, String> {
+    let store = db(&state)?;
+    let now = tidyelp_core::db::now();
+    trust::answer(&store, rule_id, kind, yes, now)?;
+    trust::offers(&store, policy::level(&store), now)
+}
+
+/// The activity log, newest first.
+#[tauri::command(async)]
+fn activity_log(state: tauri::State<Store>) -> Result<Vec<activity::Shown>, String> {
+    activity::recent(&*db(&state)?, 200, tidyelp_core::db::now())
+}
+
+/// Puts back everything Pip did on its own since local midnight.
+/// `utc_offset_minutes` comes from the interface's clock.
+#[tauri::command(async)]
+fn undo_pip_today(utc_offset_minutes: i64, state: tauri::State<Store>) -> Result<actions::BatchUndone, String> {
+    let store = db(&state)?;
+    let since = activity::day_start(tidyelp_core::db::now(), utc_offset_minutes.clamp(-14 * 60, 14 * 60) * 60);
+    let mut total = actions::BatchUndone { undone: 0, failed: Vec::new() };
+    for batch in activity::pip_batches_since(&store, since)? {
+        let entries = store.batch_entries(batch).unwrap_or_default();
+        let r = actions::undo_batch(&store, batch, &undo_roots())?;
+        demote_undone(&store, &entries);
+        total.undone += r.undone;
+        total.failed.extend(r.failed);
+    }
+    if total.undone > 0 {
+        let words = format!("You put back everything Pip did on its own today ({} file{})", total.undone, if total.undone == 1 { "" } else { "s" });
+        log(&store, Activity::new(ActKind::Undone, Actor::You, "undo", words).files(total.undone, 0));
+    }
+    Ok(total)
+}
+
 #[tauri::command(async)]
 fn history(state: tauri::State<Store>) -> Result<Vec<Entry>, String> {
     db(&state)?.history(50).map_err(|e| e.to_string())
@@ -440,7 +733,19 @@ fn history(state: tauri::State<Store>) -> Result<Vec<Entry>, String> {
 
 #[tauri::command(async)]
 fn undo_entry(id: i64, state: tauri::State<Store>) -> Result<actions::Undone, String> {
-    actions::undo(&*db(&state)?, id, &undo_roots())
+    let store = db(&state)?;
+    let undone = actions::undo(&store, id, &undo_roots())?;
+    log_undo(&store, id);
+    Ok(undone)
+}
+
+fn log_undo(store: &tidyelp_core::db::Db, entry_id: i64) {
+    let entry = store.entry(entry_id).ok().flatten();
+    if let Some(e) = &entry {
+        demote_undone(store, std::slice::from_ref(e));
+    }
+    let name = entry.map(|e| file_name_of(&e.src)).unwrap_or_default();
+    log(store, Activity::new(ActKind::Undone, Actor::You, "undo", format!("You put {name} back")).files(1, 0));
 }
 
 /// Undoes the most recent file move, even after a restart.
@@ -448,7 +753,11 @@ fn undo_entry(id: i64, state: tauri::State<Store>) -> Result<actions::Undone, St
 fn undo_last(state: tauri::State<Store>) -> Result<Option<actions::Undone>, String> {
     let store = db(&state)?;
     match store.last_undoable_move().map_err(|e| e.to_string())? {
-        Some(e) => actions::undo(&store, e.id, &undo_roots()).map(Some),
+        Some(e) => {
+            let undone = actions::undo(&store, e.id, &undo_roots())?;
+            log_undo(&store, e.id);
+            Ok(Some(undone))
+        }
         None => Ok(None),
     }
 }
@@ -481,6 +790,12 @@ fn trash_items(ids: Vec<i64>, state: tauri::State<Store>, task_state: tauri::Sta
         };
         let _ = t.hub.progress(task, outcome);
     });
+    if let Ok(out) = &result
+        && out.moved > 0
+    {
+        let words = format!("You approved: {} file{} ({}) moved to the Trash", out.moved, if out.moved == 1 { "" } else { "s" }, size_words(out.moved_bytes));
+        log(&store, Activity::new(ActKind::Did, Actor::You, "free-space", words).files(out.moved, out.moved_bytes).batch(Some(out.batch)));
+    }
     if let Some(task) = task {
         match &result {
             Ok(out) => {
@@ -512,7 +827,13 @@ fn apply_fix(fix: problems::Fix, state: tauri::State<Store>) -> Result<u64, Stri
             let temp = std::env::temp_dir();
             let (files, _) = problems::old_temp_files(&temp, 7 * DAY);
             // Some temp files are in use; trash what can be moved and skip the rest.
-            Ok(actions::trash_paths(&*db(&state)?, &files, std::slice::from_ref(&temp))?.moved_bytes)
+            let store = db(&state)?;
+            let out = actions::trash_paths(&store, &files, std::slice::from_ref(&temp))?;
+            if out.moved > 0 {
+                let words = format!("You approved: {} old temporary files ({}) moved to the Trash", out.moved, size_words(out.moved_bytes));
+                log(&store, Activity::new(ActKind::Did, Actor::You, "clear-temp", words).files(out.moved, out.moved_bytes).batch(Some(out.batch)));
+            }
+            Ok(out.moved_bytes)
         }
         problems::Fix::FreeSpace => Err("Open Free up space to choose what to remove".into()),
     }
@@ -767,6 +1088,129 @@ fn send_digest_now(app: tauri::AppHandle) -> Result<digest::Digest, String> {
 /// Checks once a minute whether the morning update is due. After a failure
 /// (no notification permission, a scan error) it waits before trying again,
 /// instead of rebuilding the update every minute.
+/// Today's tidy, waiting for the user's one tap. Taken (used up) when approved.
+struct TidyState(Mutex<Option<tidy::Bundle>>);
+
+/// Scans for today's tidy, lets Pip trash old installers if the user allowed
+/// it, and keeps the rest for the user's approval. Never deletes anything.
+fn prepare_tidy(app: &tauri::AppHandle) -> Result<Option<tidy::Bundle>, String> {
+    let downloads = downloads_dir().ok();
+    let report = storage::analyze(&user_folders(), downloads.as_deref(), 30 * DAY, 1024 * 1024 * 1024);
+    let (temp, temp_bytes) = problems::old_temp_files(&std::env::temp_dir(), 7 * DAY);
+    let now = tidyelp_core::db::now();
+    let store = app.state::<Store>();
+    let d = store.0.lock().map_err(|e| e.to_string())?;
+    let view = actions::register_storage(&d, &report)?;
+    let mut bundle = tidy::build(&view, (temp.len(), temp_bytes), now);
+    // Anything left over (daily limit) comes back in tomorrow's tidy.
+    if let Some(out) = tidy::run_auto_installers(&d, &bundle, &user_folders(), now)?
+        && out.moved > 0
+    {
+        bundle.installer_ids.clear();
+        bundle.installer_bytes = 0;
+    }
+    let bundle = (!bundle.is_empty()).then_some(bundle);
+    if let Some(b) = &bundle {
+        let mut words = format!("Found {} to tidy ({} in all). Waiting for your OK.", b.words(), tidy::size(b.total_bytes()));
+        if let Some(note) = space_note(&d, b.total_bytes()) {
+            words.push(' ');
+            words.push_str(&note);
+        }
+        log(&d, Activity::new(ActKind::Asked, Actor::Pip, "daily-tidy", words).at(now));
+    }
+    drop(d);
+    if let Ok(mut t) = app.state::<TidyState>().0.lock() {
+        *t = bundle.clone();
+    }
+    Ok(bundle)
+}
+
+#[derive(Serialize)]
+struct TidyView {
+    bundle: Option<tidy::Bundle>,
+    words: Option<String>,
+    /// Pip asks whether it may trash old installers on its own.
+    installer_offer: Option<String>,
+    installers_auto: bool,
+    /// Free space under Pip's target, or filling fast.
+    space_note: Option<String>,
+}
+
+fn tidy_view(app: &tauri::AppHandle) -> Result<TidyView, String> {
+    let bundle = app.state::<TidyState>().0.lock().map_err(|e| e.to_string())?.clone();
+    let store = app.state::<Store>();
+    let d = store.0.lock().map_err(|e| e.to_string())?;
+    let bundle_bytes = bundle.as_ref().map_or(0, |b| b.total_bytes());
+    Ok(TidyView {
+        words: bundle.as_ref().map(|b| format!("{} ({} in all)", b.words(), tidy::size(b.total_bytes()))),
+        bundle,
+        installer_offer: tidy::installer_offer(&d, policy::level(&d), tidyelp_core::db::now()),
+        installers_auto: tidy::installers_auto(&d),
+        space_note: space_note(&d, bundle_bytes),
+    })
+}
+
+#[tauri::command(async)]
+fn tidy_today(app: tauri::AppHandle) -> Result<TidyView, String> {
+    tidy_view(&app)
+}
+
+/// The user asked Pip to look for things to tidy now.
+#[tauri::command(async)]
+fn check_tidy_now(app: tauri::AppHandle) -> Result<TidyView, String> {
+    prepare_tidy(&app)?;
+    tidy_view(&app)
+}
+
+#[derive(Serialize)]
+struct TidyDone {
+    moved: usize,
+    moved_bytes: u64,
+    skipped: usize,
+}
+
+/// One tap: moves exactly today's tidy list to the Trash. The list is used up,
+/// so the same approval can't run twice.
+#[tauri::command(async)]
+fn approve_tidy(app: tauri::AppHandle) -> Result<TidyDone, String> {
+    let bundle = app.state::<TidyState>().0.lock().map_err(|e| e.to_string())?.take().ok_or("There's nothing waiting to tidy. Ask Pip to check again.")?;
+    let store = app.state::<Store>();
+    let d = store.0.lock().map_err(|e| e.to_string())?;
+    let ids: Vec<i64> = bundle.installer_ids.iter().chain(&bundle.copy_ids).copied().collect();
+    let mut done = TidyDone { moved: 0, moved_bytes: 0, skipped: 0 };
+    let mut batch = None;
+    if !ids.is_empty() {
+        let out = actions::trash_items(&d, &ids, &user_folders())?;
+        done.moved += out.moved;
+        done.moved_bytes += out.moved_bytes;
+        done.skipped += out.skipped.len();
+        batch = Some(out.batch);
+    }
+    if bundle.temp_files > 0 {
+        let temp = std::env::temp_dir();
+        let (files, _) = problems::old_temp_files(&temp, 7 * DAY);
+        let out = actions::trash_paths(&d, &files, std::slice::from_ref(&temp))?;
+        done.moved += out.moved;
+        done.moved_bytes += out.moved_bytes;
+    }
+    let now = tidyelp_core::db::now();
+    tidy::note_approved(&d, !bundle.installer_ids.is_empty(), now)?;
+    let words = format!("You approved today's tidy: {} file{} ({}) moved to the Trash", done.moved, if done.moved == 1 { "" } else { "s" }, tidy::size(done.moved_bytes));
+    log(&d, Activity::new(ActKind::Did, Actor::You, "daily-tidy", words).files(done.moved, done.moved_bytes).batch(batch).at(now));
+    Ok(done)
+}
+
+/// Yes or no to letting Pip trash old installers on its own (also "stop doing it").
+#[tauri::command(async)]
+fn set_installers_auto(yes: bool, app: tauri::AppHandle) -> Result<TidyView, String> {
+    {
+        let store = app.state::<Store>();
+        let d = store.0.lock().map_err(|e| e.to_string())?;
+        tidy::set_installers_auto(&d, yes, tidyelp_core::db::now())?;
+    }
+    tidy_view(&app)
+}
+
 fn start_digest_timer(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut last_failure: Option<digest::Failure> = None;
@@ -778,6 +1222,14 @@ fn start_digest_timer(app: tauri::AppHandle) {
                 record_disks(&app);
                 disks_recorded = today.clone();
             }
+            let tidied = app.state::<Store>().0.lock().ok().and_then(|d| d.pref("tidy.day").ok().flatten());
+            // The scan is heavy: only while the user is away, plugged in or charged, no fullscreen app.
+            if tidied.as_deref() != Some(today.as_str()) && policy::good_time(conditions(), true).is_ok() {
+                if let Ok(d) = app.state::<Store>().0.lock() {
+                    let _ = d.set_pref("tidy.day", Some(&today));
+                }
+                let _ = prepare_tidy(&app);
+            }
             let minutes = now.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
                 + now.format("%M").to_string().parse::<u32>().unwrap_or(0);
             let due = app
@@ -788,7 +1240,19 @@ fn start_digest_timer(app: tauri::AppHandle) {
                 .unwrap_or(false)
                 && digest::may_retry(last_failure.as_ref(), &today, minutes);
             if due {
-                match build_digest(user_name(&app).as_deref()).and_then(|d| notify(&app, &d)) {
+                let tidy_words = app.state::<TidyState>().0.lock().ok().and_then(|t| t.as_ref().map(|b| b.words()));
+                let diary = app.state::<Store>().0.lock().ok().and_then(|d| activity::summary_since(&d, tidyelp_core::db::now() - 24 * 3600));
+                let digest = build_digest(user_name(&app).as_deref()).map(|mut d| {
+                    if let Some(s) = diary {
+                        d.body.push(' ');
+                        d.body.push_str(&s);
+                    }
+                    if let Some(w) = tidy_words {
+                        d.body.push_str(&format!(" Today's tidy is ready: {w}. One tap in Tidyelp to approve."));
+                    }
+                    d
+                });
+                match digest.and_then(|d| notify(&app, &d)) {
                     Ok(()) => {
                         last_failure = None;
                         if let Ok(mut s) = app.state::<DigestSettings>().0.lock() {
@@ -836,8 +1300,96 @@ fn download_alert(ready: &[PathBuf], rules: &[Rule]) -> (String, String) {
     (format!("New download: {name}"), format!("Pip suggests {}. Nothing moves until you say so.", s.destination))
 }
 
+/// Downloads waiting their minute before Autopilot files them.
+struct AutopilotState(Mutex<autopilot::Queue>);
+
+/// Splits new downloads into those an automatic rule will file (with where)
+/// and the rest, which wait for the user as before.
+fn autopilot_split(app: &tauri::AppHandle, ready: &[PathBuf]) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {
+    let now = tidyelp_core::db::now();
+    let (rules, gate, undone) = match app.state::<Store>().0.lock() {
+        Ok(d) => (
+            d.rules().unwrap_or_default(),
+            autopilot::Gate::read(&d, now),
+            ready.iter().map(|p| autopilot::was_undone(&d, p)).collect::<Vec<_>>(),
+        ),
+        Err(_) => return (Vec::new(), ready.to_vec()),
+    };
+    let mut auto = Vec::new();
+    let mut manual = Vec::new();
+    for (p, undone) in ready.iter().zip(undone) {
+        let s = organizer::classify(p, &rules);
+        let ok = !undone && autopilot::decide(&s, &rules, &tidyelp_core::guardian::signals(p), gate).is_ok();
+        if ok {
+            auto.push((p.clone(), s.destination));
+        } else {
+            if let Ok(d) = app.state::<Store>().0.lock() {
+                let _ = trust::observe_tryout(&d, &s, &rules, &tidyelp_core::guardian::signals(p), now);
+            }
+            manual.push(p.clone());
+        }
+    }
+    (auto, manual)
+}
+
+/// Files the downloads whose minute is up, each checked again first.
+fn run_autopilot(app: &tauri::AppHandle, quiet: bool) {
+    // Filing one file is light, but not during a game, a presentation or on a low battery.
+    // Files stay in the queue and go when the moment is right.
+    if policy::good_time(conditions(), false).is_err() {
+        return;
+    }
+    let now = tidyelp_core::db::now();
+    let due = app.state::<AutopilotState>().0.lock().map(|mut q| q.take_due(now)).unwrap_or_default();
+    if due.is_empty() {
+        return;
+    }
+    let (Ok(downloads), Ok(roots)) = (downloads_dir(), filing_roots()) else {
+        return;
+    };
+    for path in due {
+        let result = match app.state::<Store>().0.lock() {
+            Ok(d) => autopilot::file_one(&d, &path, &downloads, &roots, now),
+            Err(_) => return,
+        };
+        let filed = match result {
+            Ok(Ok(f)) => f,
+            // Left for the user (paused, rule turned off, file changed...) or failed: nothing moved.
+            Ok(Err(_)) | Err(_) => continue,
+        };
+        if let Ok(mut t) = app.state::<TaskState>().0.lock() {
+            let step = StepRef { item: filed.item, name: filed.file_name.clone() };
+            if let Ok(task) =
+                approved_task_from(&mut t, TaskKind::FileDownloads, Source::Autopilot, "File a download by your automatic rule", vec![step])
+            {
+                let _ = t.hub.progress(
+                    task,
+                    StepOutcome::Moved {
+                        item: filed.item,
+                        journal_entry: filed.done.entry_id,
+                        to_folder: filed.done.to.as_deref().map(folder_of).unwrap_or_default(),
+                        new_folder: filed.done.new_folder,
+                    },
+                );
+                let _ = t.hub.finish(task, Some(filed.batch));
+                t.by_batch.insert(filed.batch, task);
+            }
+        }
+        let _ = app.emit("autopilot-filed", &filed);
+        if !quiet {
+            let _ = app
+                .notification()
+                .builder()
+                .title(format!("Pip filed {}", filed.file_name))
+                .body(format!("Into {} by your automatic rule. Open Tidyelp to undo it.", filed.destination))
+                .show();
+        }
+    }
+}
+
 /// Checks Downloads every few seconds. Tells the interface and, outside quiet
-/// hours, shows a notification. It never moves anything.
+/// hours, shows a notification. It moves nothing itself: only Autopilot does,
+/// for rules the user set to automatic, after a minute's wait.
 fn start_watcher(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut tracker = watch::Tracker::default();
@@ -853,17 +1405,43 @@ fn start_watcher(app: tauri::AppHandle) {
                     let ready = tracker.observe(listing);
                     if !ready.is_empty() {
                         let _ = app.emit("downloads-changed", ready.len());
+                        if let Ok(d) = app.state::<Store>().0.lock() {
+                            let n = ready.len();
+                            log(&d, Activity::new(ActKind::Noticed, Actor::Pip, "watch", format!("Noticed {n} new download{}", if n == 1 { "" } else { "s" })).files(n, 0));
+                        }
+                        let (auto, manual) = autopilot_split(&app, &ready);
+                        if !auto.is_empty() {
+                            let paths: Vec<PathBuf> = auto.iter().map(|(p, _)| p.clone()).collect();
+                            if let Ok(mut q) = app.state::<AutopilotState>().0.lock() {
+                                q.add(&paths, tidyelp_core::db::now());
+                            }
+                            let _ = app.emit("autopilot-waiting", paths.len());
+                        }
                         let paused = PAUSED_UNTIL.load(Ordering::Relaxed) > tidyelp_core::db::now();
                         if !quiet && !paused {
-                            let rules = app.state::<Store>().0.lock().ok().and_then(|d| d.rules().ok()).unwrap_or_default();
-                            let (title, body) = download_alert(&ready, &rules);
-                            let _ = app.notification().builder().title(title).body(body).show();
+                            if let Some((p, dest)) = auto.first() {
+                                let (title, body) = if auto.len() > 1 {
+                                    (format!("Pip will file {} downloads", auto.len()), "In a minute, by your automatic rules. Open Tidyelp to pause.".to_string())
+                                } else {
+                                    (format!("Pip will file {}", file_name_of(p)), format!("Into Documents/{dest} in a minute, by your automatic rule. Open Tidyelp to pause."))
+                                };
+                                let _ = app.notification().builder().title(title).body(body).show();
+                            }
+                            if !manual.is_empty() {
+                                let rules = app.state::<Store>().0.lock().ok().and_then(|d| d.rules().ok()).unwrap_or_default();
+                                let (title, body) = download_alert(&manual, &rules);
+                                let _ = app.notification().builder().title(title).body(body).show();
+                            }
                         }
                     }
                 }
+                run_autopilot(&app, quiet);
             } else {
                 // Start fresh when watching is turned back on, so old files aren't announced.
                 tracker = watch::Tracker::default();
+                if let Ok(mut q) = app.state::<AutopilotState>().0.lock() {
+                    q.clear();
+                }
             }
             std::thread::sleep(WATCH_EVERY);
         }
@@ -1050,6 +1628,8 @@ pub fn run() {
             app.manage(Store(Mutex::new(store)));
             app.manage(DigestSettings(Mutex::new(settings)));
             app.manage(PlanState(Mutex::new(None)));
+            app.manage(TidyState(Mutex::new(None)));
+            app.manage(AutopilotState(Mutex::new(autopilot::Queue::default())));
             app.manage(TaskState(Mutex::new(Tasks {
                 hub: TaskHub::new(WindowSink(handle.clone())),
                 by_batch: std::collections::HashMap::new(),
@@ -1092,6 +1672,20 @@ pub fn run() {
             list_rules,
             save_rule,
             delete_rule,
+            set_rule_auto,
+            activity_log,
+            undo_pip_today,
+            get_autonomy,
+            set_autonomy_level,
+            pause_pip,
+            autonomy_offers,
+            answer_offer,
+            tidy_today,
+            check_tidy_now,
+            approve_tidy,
+            set_installers_auto,
+            autopilot_status,
+            set_autopilot_paused,
             decline_rule,
             disk_history,
             care_report,

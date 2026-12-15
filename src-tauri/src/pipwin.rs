@@ -106,7 +106,7 @@ pub fn fullscreen_state(quns: i32) -> bool {
 }
 
 #[cfg(windows)]
-fn fullscreen_now() -> bool {
+pub fn fullscreen_now() -> bool {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHQueryUserNotificationState(state: *mut i32) -> i32;
@@ -119,7 +119,7 @@ fn fullscreen_now() -> bool {
 
 /// Mac and Linux have no reliable signal yet; "hide for 1 hour" covers them.
 #[cfg(not(windows))]
-fn fullscreen_now() -> bool {
+pub fn fullscreen_now() -> bool {
     false
 }
 

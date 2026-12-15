@@ -16,7 +16,7 @@ export type OrganizeItem = {
 };
 export type Signal = { kind: string; text: string };
 export type RuleKind = "extension" | "name_contains";
-export type Rule = { id: number; kind: RuleKind; value: string; folder: string; created_at: number };
+export type Rule = { id: number; kind: RuleKind; value: string; folder: string; created_at: number; /** Pip files matches on its own (Autopilot). */ auto: boolean };
 export type Proposal = { kind: RuleKind; value: string; folder: string; times: number };
 export type Done = { entry_id: number; to: string | null; bytes: number; proposal: Proposal | null };
 export type Undone = { restored_to: string | null; how_to: string | null };
@@ -80,12 +80,48 @@ export async function listRules(): Promise<Rule[]> {
 
 export async function saveRule(kind: RuleKind, value: string, folder: string): Promise<Rule[]> {
   if (inTauri) return invoke("save_rule", { kind, value, folder });
-  return (sampleRules = [...sampleRules, { id: Date.now(), kind, value, folder, created_at: Date.now() / 1000 }]);
+  return (sampleRules = [...sampleRules, { id: Date.now(), kind, value, folder, created_at: Date.now() / 1000, auto: false }]);
 }
 
 export async function deleteRule(id: number): Promise<Rule[]> {
   if (inTauri) return invoke("delete_rule", { id });
   return (sampleRules = sampleRules.filter((r) => r.id !== id));
+}
+
+/** Lets a rule file matching downloads on its own, or stops it. */
+export async function setRuleAuto(id: number, auto: boolean): Promise<Rule[]> {
+  if (inTauri) return invoke("set_rule_auto", { id, auto });
+  return (sampleRules = sampleRules.map((r) => (r.id === id ? { ...r, auto } : r)));
+}
+
+export type AutopilotStatus = {
+  paused: boolean;
+  left_today: number;
+  daily_limit: number;
+  /** [file name, seconds until Pip files it] */
+  waiting: [string, number][];
+  watching: boolean;
+};
+
+export async function autopilotStatus(): Promise<AutopilotStatus> {
+  return inTauri ? invoke("autopilot_status") : { paused: false, left_today: 50, daily_limit: 50, waiting: [], watching: true };
+}
+
+export async function setAutopilotPaused(paused: boolean): Promise<void> {
+  if (inTauri) await invoke("set_autopilot_paused", { paused });
+}
+
+/** A download Autopilot filed. Undo with undoPlan(batch). */
+export type AutopilotFiled = { file_name: string; destination: string; rule_id: number; item: number; batch: number };
+
+export async function onAutopilot(filed: (f: AutopilotFiled) => void, waiting: () => void): Promise<() => void> {
+  if (!inTauri) return () => {};
+  const a = await listen<AutopilotFiled>("autopilot-filed", (e) => filed(e.payload));
+  const b = await listen<number>("autopilot-waiting", () => waiting());
+  return () => {
+    a();
+    b();
+  };
 }
 
 export async function declineRule(p: Proposal): Promise<void> {
@@ -163,6 +199,132 @@ export async function undoEntry(id: number): Promise<Undone> {
   if (inTauri) return invoke("undo_entry", { id });
   sampleHistory = sampleHistory.map((e) => (e.id === id ? { ...e, status: "undone" } : e));
   return { restored_to: "/Downloads", how_to: null };
+}
+
+/** One line of Pip's diary (the activity log). */
+export type Activity = {
+  id: number;
+  at: number;
+  kind: "did" | "held" | "would_have" | "asked" | "declined" | "undone" | "noticed";
+  actor: "pip" | "you";
+  job: string;
+  summary: string;
+  count: number;
+  bytes: number;
+  batch: number | null;
+  undoable: boolean;
+};
+
+const sampleActivity: Activity[] = [
+  { id: 3, at: Date.now() / 1000 - 60, kind: "did", actor: "pip", job: "file-by-rule", summary: "Filed invoice-0042.pdf into Documents/Invoices by your automatic rule", count: 1, bytes: 120000, batch: 9, undoable: true },
+  { id: 2, at: Date.now() / 1000 - 120, kind: "held", actor: "pip", job: "file-by-rule", summary: "Left a private document for you: Pip never moves private documents on its own", count: 0, bytes: 0, batch: null, undoable: false },
+  { id: 1, at: Date.now() / 1000 - 180, kind: "noticed", actor: "pip", job: "watch", summary: "Noticed 2 new downloads", count: 2, bytes: 0, batch: null, undoable: false },
+];
+
+export async function activityLog(): Promise<Activity[]> {
+  return inTauri ? invoke("activity_log") : sampleActivity;
+}
+
+/** Puts back everything Pip did on its own since local midnight. */
+export async function undoPipToday(): Promise<BatchUndone> {
+  return inTauri ? invoke("undo_pip_today", { utcOffsetMinutes: -new Date().getTimezoneOffset() }) : { undone: 1, failed: [] };
+}
+
+export type Level = "hands_on" | "helper" | "autopilot";
+export type PauseState = { state: "running" } | { state: "until"; at: number } | { state: "until_resumed" };
+export type Tier = "watch" | "do_and_tell" | "prepare_and_ask" | "never_alone";
+export type Autonomy = {
+  level: Level;
+  pause: PauseState;
+  left_today: number;
+  daily_limit: number;
+  jobs: { job: string; describe: string; ceiling: Tier }[];
+};
+
+let sampleAutonomy: Autonomy = {
+  level: "helper",
+  pause: { state: "running" },
+  left_today: 48,
+  daily_limit: 50,
+  jobs: [
+    { job: "file-by-rule", describe: "File new downloads into Documents by your rules", ceiling: "do_and_tell" },
+    { job: "trash-duplicates", describe: "Move extra copies of the same file to the Trash", ceiling: "prepare_and_ask" },
+    { job: "empty-trash", describe: "Empty the Trash", ceiling: "never_alone" },
+  ],
+};
+
+export async function getAutonomy(): Promise<Autonomy> {
+  return inTauri ? invoke("get_autonomy") : sampleAutonomy;
+}
+
+export async function setAutonomyLevel(level: Level): Promise<void> {
+  if (inTauri) return invoke("set_autonomy_level", { level });
+  sampleAutonomy = { ...sampleAutonomy, level };
+}
+
+/** minutes 0 = until turned back on. */
+export async function pausePip(minutes: number, resume = false): Promise<PauseState> {
+  if (inTauri) return invoke("pause_pip", { minutes, resume });
+  const pause: PauseState = resume ? { state: "running" } : minutes > 0 ? { state: "until", at: Date.now() / 1000 + minutes * 60 } : { state: "until_resumed" };
+  sampleAutonomy = { ...sampleAutonomy, pause };
+  return pause;
+}
+
+export type OfferKind = "try_out" | "turn_on";
+export type Offer = { rule_id: number; kind: OfferKind; words: string };
+
+let sampleOffers: Offer[] = [
+  { rule_id: 1, kind: "try_out", words: "You filed .pdf files into Documents/Invoices 3 times in a row. Want Pip to try doing it for a week? It will only show you what it would have done." },
+];
+
+export async function autonomyOffers(): Promise<Offer[]> {
+  return inTauri ? invoke("autonomy_offers") : sampleOffers;
+}
+
+export async function answerOffer(o: Offer, yes: boolean): Promise<Offer[]> {
+  if (inTauri) return invoke("answer_offer", { ruleId: o.rule_id, kind: o.kind, yes });
+  sampleOffers = sampleOffers.filter((x) => x !== o);
+  return sampleOffers;
+}
+
+export type TidyBundle = {
+  made_at: number;
+  installer_ids: number[];
+  copy_ids: number[];
+  installer_bytes: number;
+  copy_bytes: number;
+  temp_files: number;
+  temp_bytes: number;
+};
+export type TidyView = { bundle: TidyBundle | null; words: string | null; installer_offer: string | null; installers_auto: boolean; space_note: string | null };
+export type TidyDone = { moved: number; moved_bytes: number; skipped: number };
+
+let sampleTidy: TidyView = {
+  bundle: { made_at: Date.now() / 1000, installer_ids: [1, 2], copy_ids: [3], installer_bytes: 900e6, copy_bytes: 20e6, temp_files: 40, temp_bytes: 300e6 },
+  words: "2 old installers (858 MB), 1 extra copy (19 MB) and old temporary files (286 MB) (1.1 GB in all)",
+  installer_offer: null,
+  installers_auto: false,
+  space_note: "Free space is 9.5 GB, under the 15 GB Pip aims to keep. Today's tidy frees 1.1 GB.",
+};
+
+export async function tidyToday(): Promise<TidyView> {
+  return inTauri ? invoke("tidy_today") : sampleTidy;
+}
+
+export async function checkTidyNow(): Promise<TidyView> {
+  return inTauri ? invoke("check_tidy_now") : sampleTidy;
+}
+
+export async function approveTidy(): Promise<TidyDone> {
+  if (inTauri) return invoke("approve_tidy");
+  sampleTidy = { ...sampleTidy, bundle: null, words: null };
+  return { moved: 43, moved_bytes: 1.2e9, skipped: 0 };
+}
+
+export async function setInstallersAuto(yes: boolean): Promise<TidyView> {
+  if (inTauri) return invoke("set_installers_auto", { yes });
+  sampleTidy = { ...sampleTidy, installer_offer: null, installers_auto: yes };
+  return sampleTidy;
 }
 
 export async function history(): Promise<Entry[]> {

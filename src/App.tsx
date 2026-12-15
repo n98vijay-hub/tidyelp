@@ -1,18 +1,23 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   applyFix, fileItem, trashDownload, fileName, findProblems, gb, OrganizeItem, Problem, scanDownloads, scanForViruses, Status, SpaceView,
-  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, DigestSettings, getDigestSettings,
+  storageReport, systemStatus, trashItems, undoLast, undoEntry, history, Entry, Activity, activityLog, undoPipToday, Autonomy, getAutonomy, Offer, autonomyOffers, answerOffer, TidyView, tidyToday, checkTidyNow, approveTidy, setInstallersAuto, setAutonomyLevel, pausePip, Level, DigestSettings, getDigestSettings,
   setDigestSettings, sendDigestNow, askPip, localAiAvailable, Memory, getMemory, setName, addFact, updateFact, deleteFact,
   resetMemory, importOldMemory, Undone, Proposal, Rule, RuleKind, listRules, saveRule, deleteRule, declineRule, scanDownload,
   DiskDay, diskHistory, CareReport, careReport, getAutostart, setAutostart, setBackgroundSettings, onDownloadsChanged,
+  AutopilotFiled, AutopilotStatus, autopilotStatus, onAutopilot, setAutopilotPaused, setRuleAuto,
   PlanView, makePlan, runPlan, undoPlan, cancelPlan, pipContext, PipWindow, getPipWindow, setPipWindow, onPipWindowChanged, showPipNow,
 } from "./api";
 import { allSteps } from "./plan";
+import { ruleLabel } from "./insights";
 import { PlanAsk, PlanPanel } from "./planPanel";
 import { clearOldMemory, fromModel, Job, readOldMemory, understand } from "./brain";
 import { Choice, initialChoice, withoutTrashed } from "./cleanup";
 import { HistoryPanel, MemoryPanel, SpacePanel } from "./panels";
-import { DownloadsPanel, RulesPanel } from "./filing";
+import { ActivityPanel } from "./activityPanel";
+import { AutonomyPanel } from "./autonomyPanel";
+import { TidyPanel } from "./tidyPanel";
+import { AutopilotPanel, DownloadsPanel, RulesPanel } from "./filing";
 import { BackgroundPanel, DesktopPipOffer, DesktopPipPanel, shouldOfferDesktopPip, StorageHistoryPanel } from "./settings";
 import { CarePanel } from "./carePanel";
 import { friendlyAppName } from "./appName";
@@ -50,6 +55,10 @@ export default function App() {
   const [space, setSpace] = useState<SpaceView | null>(null);
   const [choice, setChoice] = useState<Choice>({ keep: {}, trash: new Set() });
   const [entries, setEntries] = useState<Entry[]>([]);
+  const [diary, setDiary] = useState<Activity[]>([]);
+  const [autonomy, setAutonomy] = useState<Autonomy | null>(null);
+  const [offers, setOffers] = useState<Offer[]>([]);
+  const [tidy, setTidy] = useState<TidyView | null>(null);
   const [problems, setProblems] = useState<Problem[] | null>(null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [draft, setDraft] = useState("");
@@ -60,6 +69,8 @@ export default function App() {
   const [localAi, setLocalAi] = useState(false);
   const [thinking, setThinking] = useState(false);
   const [rules, setRules] = useState<Rule[]>([]);
+  const [autopilot, setAutopilot] = useState<AutopilotStatus>({ paused: false, left_today: 0, daily_limit: 50, waiting: [], watching: true });
+  const [autoFiled, setAutoFiled] = useState<AutopilotFiled[]>([]);
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [diskDays, setDiskDays] = useState<DiskDay[]>([]);
   const [care, setCare] = useState<CareReport | null>(null);
@@ -151,10 +162,25 @@ export default function App() {
       else say(`I noticed ${n === 1 ? "a new download" : `${n} new downloads`}. Tap "Tidy my downloads" to see where they'd go.`);
     }).then((f) => (gone ? f() : (stop = f)));
     onPipWindowChanged(setPipWin).then((f) => (gone ? f() : (stopPip = f)));
+    autopilotStatus().then(setAutopilot).catch(() => {});
+    let stopAuto: (() => void) | undefined;
+    onAutopilot(
+      (f) => {
+        setAutoFiled((xs) => [f, ...xs.filter((x) => x.batch !== f.batch)].slice(0, 5));
+        say(`I filed ${f.file_name} into ${f.destination} by your automatic rule. You can undo it under Autopilot.`, "happy");
+        autopilotStatus().then(setAutopilot).catch(() => {});
+        refreshHistory();
+      },
+      () => {
+        autopilotStatus().then(setAutopilot).catch(() => {});
+        say("A new download matches one of your automatic rules. I'll file it in a minute. You can pause me under Autopilot.");
+      },
+    ).then((f) => (gone ? f() : (stopAuto = f)));
     return () => {
       gone = true;
       stop?.();
       stopPip?.();
+      stopAuto?.();
     };
   }, []);
 
@@ -175,6 +201,108 @@ export default function App() {
 
   function refreshHistory() {
     history().then(setEntries).catch(() => {});
+    activityLog().then(setDiary).catch(() => {});
+    getAutonomy().then(setAutonomy).catch(() => {});
+    autonomyOffers().then(setOffers).catch(() => {});
+    tidyToday().then(setTidy).catch(() => {});
+  }
+
+  async function tidyAction(work: () => Promise<string>) {
+    setBusy(true);
+    try {
+      say(await work());
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
+  }
+
+  const approveToday = () =>
+    tidyAction(async () => {
+      const r = await approveTidy();
+      return r.moved === 0
+        ? "Nothing needed moving after all."
+        : `Done. ${r.moved} file${r.moved === 1 ? "" : "s"} went to the Trash${r.skipped ? `, ${r.skipped} had changed so I left them` : ""}. Undo is in Pip's diary.`;
+    });
+  const checkTidy = () =>
+    tidyAction(async () => {
+      const v = await checkTidyNow();
+      setTidy(v);
+      return v.words ? `I found ${v.words}.` : "Nothing to tidy right now.";
+    });
+  const answerInstallers = (yes: boolean) =>
+    tidyAction(async () => {
+      setTidy(await setInstallersAuto(yes));
+      return yes ? "Okay. I'll move old installers to the Trash on my own, and tell you each time." : "Okay, I'll ask first.";
+    });
+
+  async function answer(o: Offer, yes: boolean) {
+    setBusy(true);
+    try {
+      setOffers(await answerOffer(o, yes));
+      if (!yes) say("Okay, I'll keep asking you.");
+      else if (o.kind === "try_out") say("Great. For a week I'll only write down what I would have done, then show you.");
+      else say("Thanks. I'll file those on my own now, and you can undo any of it.");
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
+      refreshHistory();
+      listRules().then(setRules).catch(() => {});
+    }
+  }
+
+  async function changeLevel(l: Level) {
+    try {
+      await setAutonomyLevel(l);
+      say(l === "hands_on" ? "Okay, I'll ask before doing anything." : l === "helper" ? "Okay, I'll only do the jobs you switched on." : "Okay. I'll do the jobs you switched on, and offer to help with more sooner.");
+    } catch (e) {
+      say(String(e));
+    } finally {
+      refreshHistory();
+      autopilotStatus().then(setAutopilot).catch(() => {});
+    }
+  }
+
+  async function pauseOrResume(minutes: number, resume = false) {
+    try {
+      await pausePip(minutes, resume);
+      say(resume ? "Back to work." : "Paused. I won't change anything on my own until then.");
+    } catch (e) {
+      say(String(e));
+    } finally {
+      refreshHistory();
+      autopilotStatus().then(setAutopilot).catch(() => {});
+    }
+  }
+
+  async function undoDiary(a: Activity) {
+    if (a.batch === null) return;
+    setBusy(true);
+    try {
+      const r = await undoPlan(a.batch);
+      say(r.failed.length ? `I couldn't put everything back: ${r.failed[0][1]}` : "Done, that's back where it was.");
+    } catch (e) {
+      say(`I couldn't undo that: ${String(e)}`);
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
+  }
+
+  async function undoToday() {
+    setBusy(true);
+    try {
+      const r = await undoPipToday();
+      say(r.failed.length ? `I put back ${r.undone}, but ${r.failed.length} couldn't move: ${r.failed[0][1]}` : `Done. I put back all ${r.undone} things I did on my own today.`);
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
+      refreshHistory();
+    }
   }
 
   async function changeMemory(change: Promise<Memory>) {
@@ -356,7 +484,7 @@ export default function App() {
     try {
       setRules(await saveRule(p.kind, p.value, p.folder));
       setProposal(null);
-      say(`Got it. From now on I'll suggest Documents/${p.folder} for those. You can change it under Your filing rules.`, "happy");
+      say(`Got it. From now on I'll suggest Documents/${p.folder} for those. You can change it under Your filing rules, or tick "Let Pip do this automatically" there to have me file them on my own.`, "happy");
     } catch (e) {
       say(String(e));
     }
@@ -378,6 +506,48 @@ export default function App() {
     } catch (e) {
       say(String(e));
       return false;
+    }
+  }
+
+  // Count down while downloads wait for Autopilot.
+  useEffect(() => {
+    if (autopilot.waiting.length === 0) return;
+    const t = setTimeout(() => autopilotStatus().then(setAutopilot).catch(() => {}), 3000);
+    return () => clearTimeout(t);
+  }, [autopilot]);
+
+  async function changeRuleAuto(id: number, auto: boolean) {
+    try {
+      setRules(await setRuleAuto(id, auto));
+      setAutopilot(await autopilotStatus());
+      const r = rules.find((x) => x.id === id);
+      if (auto && r) say(`OK. From now on I'll file new ${ruleLabel(r.kind, r.value).toLowerCase()} into Documents/${r.folder} on my own, a minute after they download. You can undo any of them.`, "happy");
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function pauseAutopilot(paused: boolean) {
+    try {
+      await setAutopilotPaused(paused);
+      setAutopilot(await autopilotStatus());
+      refreshHistory();
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function undoAutoFiled(f: AutopilotFiled) {
+    setBusy(true);
+    try {
+      const r = await undoPlan(f.batch);
+      setAutoFiled((xs) => xs.filter((x) => x.batch !== f.batch));
+      say(r.failed.length ? `I couldn't put ${f.file_name} back: ${r.failed[0][1]}` : `Done: ${f.file_name} is back in Downloads.`);
+      refreshHistory();
+    } catch (e) {
+      say(String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -699,7 +869,24 @@ export default function App() {
           <StorageHistoryPanel days={diskDays} />
           <CarePanel report={care} onRefresh={loadCare} />
 
-          <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} />
+          <AutopilotPanel
+            status={autopilot}
+            recent={autoFiled}
+            autoRules={rules.filter((r) => r.auto).length}
+            onPause={pauseAutopilot}
+            onUndo={undoAutoFiled}
+            busy={busy}
+          />
+
+          <RulesPanel rules={rules} onSave={addRule} onDelete={removeRule} onAuto={changeRuleAuto} />
+
+          {tidy && (
+            <TidyPanel view={tidy} onApprove={approveToday} onReview={() => runJob("storage")} onCheck={checkTidy} onInstallers={answerInstallers} busy={busy} />
+          )}
+
+          {autonomy && <AutonomyPanel autonomy={autonomy} offers={offers} onAnswer={answer} onLevel={changeLevel} onPause={pauseOrResume} busy={busy} />}
+
+          <ActivityPanel list={diary} onUndo={undoDiary} onUndoToday={undoToday} busy={busy} />
 
           <HistoryPanel entries={entries} onUndo={undoOne} busy={busy} />
 

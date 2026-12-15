@@ -92,6 +92,33 @@ const MIGRATIONS: &[&str] = &[
         free_gb REAL NOT NULL,
         PRIMARY KEY(day, mount)
     );",
+    // 3: Autopilot. A rule can be allowed to file on its own (off unless the
+    // user turns it on), and the journal says which moves Autopilot made.
+    "ALTER TABLE rules ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE journal ADD COLUMN source TEXT;",
+    // 4: the activity log: every decision Pip made or was asked to make,
+    // including what it held back and why. Plain words only, never contents.
+    "CREATE TABLE activity (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        job TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        batch INTEGER
+    );
+    CREATE INDEX activity_at ON activity(at);",
+    // 5: how much the user trusts each rule: approvals in a row, the 7-day
+    // try-out, and when Pip may next offer to make it automatic.
+    "CREATE TABLE rule_trust (
+        rule_id INTEGER PRIMARY KEY REFERENCES rules(id) ON DELETE CASCADE,
+        streak INTEGER NOT NULL DEFAULT 0,
+        tryout_until INTEGER,
+        tryout_seen INTEGER NOT NULL DEFAULT 0,
+        offer_after INTEGER NOT NULL DEFAULT 0
+    );",
 ];
 
 pub fn now() -> i64 {
@@ -127,6 +154,91 @@ impl Db {
             tx.commit()?;
         }
         Ok(Db { conn })
+    }
+
+    // ---- activity log ----
+
+    pub fn add_activity(&self, a: &crate::activity::Activity) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO activity (at, kind, actor, job, summary, count, bytes, batch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![a.at, a.kind.as_str(), a.actor.as_str(), a.job, a.summary, a.count, a.bytes, a.batch],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Newest first.
+    pub fn activities(&self, limit: u32) -> Result<Vec<crate::activity::Activity>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, at, kind, actor, job, summary, count, bytes, batch FROM activity ORDER BY at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit], |r| {
+            Ok(crate::activity::Activity {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                kind: crate::activity::Kind::parse(&r.get::<_, String>(2)?).unwrap_or(crate::activity::Kind::Noticed),
+                actor: crate::activity::Actor::parse(&r.get::<_, String>(3)?),
+                job: r.get(4)?,
+                summary: r.get(5)?,
+                count: r.get(6)?,
+                bytes: r.get(7)?,
+                batch: r.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Deletes log entries older than `before` (seconds). The journal is untouched.
+    pub fn prune_activity(&self, before: i64) -> Result<usize> {
+        self.conn.execute("DELETE FROM activity WHERE at < ?1", params![before])
+    }
+
+    /// Journal batches Pip made on its own (`actor` pip, kind did) since `since`.
+    pub fn pip_batches_since(&self, since: i64) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT batch FROM activity WHERE actor = 'pip' AND kind = 'did' AND batch IS NOT NULL AND at >= ?1 ORDER BY batch DESC",
+        )?;
+        let rows = st.query_map(params![since], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// True if the batch still has a move or trash that can be undone.
+    pub fn batch_undoable(&self, batch: i64) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM journal WHERE batch = ?1 AND status = 'done' AND (detail IS NULL OR detail != 'Put back (undo)')",
+            params![batch],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    // ---- rule trust ----
+
+    pub fn trust(&self, rule_id: i64) -> Result<crate::trust::Trust> {
+        let t = self
+            .conn
+            .query_row(
+                "SELECT streak, tryout_until, tryout_seen, offer_after FROM rule_trust WHERE rule_id = ?1",
+                params![rule_id],
+                |r| {
+                    Ok(crate::trust::Trust {
+                        streak: r.get::<_, i64>(0)? as u32,
+                        tryout_until: r.get(1)?,
+                        tryout_seen: r.get::<_, i64>(2)? as u32,
+                        offer_after: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(t.unwrap_or_default())
+    }
+
+    pub fn set_trust(&self, rule_id: i64, t: &crate::trust::Trust) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rule_trust (rule_id, streak, tryout_until, tryout_seen, offer_after) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(rule_id) DO UPDATE SET streak = ?2, tryout_until = ?3, tryout_seen = ?4, offer_after = ?5",
+            params![rule_id, t.streak as i64, t.tryout_until, t.tryout_seen as i64, t.offer_after],
+        )?;
+        Ok(())
     }
 
     // ---- scans ----
@@ -257,6 +369,34 @@ impl Db {
             .optional()
     }
 
+    /// Marks every entry of a batch as made by `source` (e.g. "autopilot").
+    pub fn set_batch_source(&self, batch: i64, source: &str) -> Result<()> {
+        self.conn.execute("UPDATE journal SET source = ?2 WHERE batch = ?1", params![batch, source])?;
+        Ok(())
+    }
+
+    /// Moves made by `source` since `since` (seconds), undone ones included,
+    /// so undoing doesn't give Autopilot more moves.
+    pub fn moves_by_since(&self, source: &str, since: i64) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM journal WHERE source = ?1 AND op IN ('move', 'trash') AND status IN ('done', 'undone') AND created_at >= ?2",
+            params![source, since],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// True if a move by `source` from `src` was undone: the user put that
+    /// file back, so `source` must leave it alone.
+    pub fn undone_by_user(&self, source: &str, src: &Path) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM journal WHERE source = ?1 AND src = ?2 AND status = 'undone'",
+            params![source, src.to_string_lossy()],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Newest first.
     pub fn history(&self, limit: u32) -> Result<Vec<Entry>> {
         let mut st = self
@@ -365,15 +505,15 @@ impl Db {
     // ---- filing rules and learning ----
 
     pub fn rules(&self) -> Result<Vec<Rule>> {
-        let mut st = self.conn.prepare("SELECT id, kind, value, folder, created_at FROM rules ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT id, kind, value, folder, created_at, auto FROM rules ORDER BY id")?;
         let rows = st.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, value, folder, created_at) = row?;
+            let (id, kind, value, folder, created_at, auto) = row?;
             if let Some(kind) = Match::parse(&kind) {
-                out.push(Rule { id, kind, value, folder, created_at });
+                out.push(Rule { id, kind, value, folder, created_at, auto: auto != 0 });
             }
         }
         Ok(out)
@@ -388,6 +528,14 @@ impl Db {
             params![kind.as_str(), value, folder, now()],
         )?;
         Ok(())
+    }
+
+    /// Lets a rule file matching downloads on its own (Autopilot), or stops it.
+    /// Changing a rule's folder keeps this setting; it is never turned on
+    /// except by this call.
+    pub fn set_rule_auto(&self, id: i64, auto: bool) -> Result<bool> {
+        let n = self.conn.execute("UPDATE rules SET auto = ?2 WHERE id = ?1", params![id, auto as i64])?;
+        Ok(n > 0)
     }
 
     pub fn delete_rule(&self, id: i64) -> Result<()> {
@@ -521,7 +669,7 @@ impl Item {
 }
 
 const ENTRY_SELECT: &str =
-    "SELECT id, batch, created_at, op, src, dst, size, mtime_ns, status, detail, undone_at FROM journal";
+    "SELECT id, batch, created_at, op, src, dst, size, mtime_ns, status, detail, undone_at, source FROM journal";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
@@ -538,6 +686,8 @@ pub struct Entry {
     pub status: String,
     pub detail: Option<String>,
     pub undone_at: Option<i64>,
+    /// Who made the move when it wasn't the user directly: "autopilot".
+    pub source: Option<String>,
 }
 
 impl Entry {
@@ -554,6 +704,7 @@ impl Entry {
             status: r.get(8)?,
             detail: r.get(9)?,
             undone_at: r.get(10)?,
+            source: r.get(11)?,
         })
     }
 

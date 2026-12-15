@@ -73,6 +73,8 @@ pub enum Source {
     Watcher,
     /// A timer, like the morning update.
     Schedule,
+    /// A rule the user allowed to file on its own.
+    Autopilot,
 }
 
 /// One step of a task, named by the scan item it acts on.
